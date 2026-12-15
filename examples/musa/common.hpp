@@ -46,6 +46,7 @@ struct Session {
     };
     Input input{};
     Input* device = nullptr;
+    uint8_t* page_raw = nullptr;
     uint8_t* page = nullptr;
     io::IoContext* context = nullptr;
     io::IoLink link;
@@ -73,7 +74,11 @@ struct Session {
             throw std::runtime_error("Missing target connection acknowledgement");
         check(io::activate_link(&link), "activate_link");
 
-        check(musaMalloc(&page, kBlockBytes));
+        // Allocate an extra page so the registered payload buffer is always 4 KiB
+        // aligned (required by MUSA DMA-BUF export when peer-memory is absent).
+        check(musaMalloc(&page_raw, kBlockBytes * 2));
+        page = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(page_raw) + kBlockBytes - 1) &
+                                          ~uintptr_t(kBlockBytes - 1));
         check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
         check(musaMalloc(&device, sizeof(Input)));
         input.request = {block_id, buffer.view.address, buffer.view.lkey};
@@ -107,7 +112,7 @@ struct Session {
             exit_code = 1;
         if (device && musaFree(device) != musaSuccess)
             exit_code = 1;
-        if (page && musaFree(page) != musaSuccess)
+        if (page_raw && musaFree(page_raw) != musaSuccess)
             exit_code = 1;
         return exit_code;
     }

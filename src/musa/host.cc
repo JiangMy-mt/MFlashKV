@@ -20,6 +20,11 @@ ibv_mr* reg(IoContext* c, void* ptr, size_t bytes) {
         return mr;
     int fd = -1;
     uintptr_t va = reinterpret_cast<uintptr_t>(ptr);
+    if ((va & (kBlockBytes - 1)) || (bytes & (kBlockBytes - 1))) {
+        std::fprintf(stderr, "mflashkv: DMA-BUF registration requires 4 KiB aligned address/size (ptr=%p, bytes=%zu)\n",
+                     ptr, bytes);
+        return nullptr;
+    }
     if (muMemGetHandleForAddressRange(&fd, va, bytes, MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) != MUSA_SUCCESS)
         return nullptr;
     auto* mr = ibv_reg_dmabuf_mr(c->pd, 0, bytes, va, fd, IBV_ACCESS_LOCAL_WRITE);
