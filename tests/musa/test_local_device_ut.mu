@@ -263,6 +263,55 @@ int main() {
         printf("[PASS] L2_nvme_error_isolation_and_sticky_fault\n");
     }
 
+    // 6. Mid-wave fault safety: never report IoCode::Success for an uncopied Read page
+    //    (covers both Pipelined partial-batch flush and Fused uncopied withdrawal).
+    for (int pol = 0; pol < 2; ++pol) {
+        MockEnv ef;
+        assert(ef.init(3 + uint32_t(pol), 256) == 0);
+        LocalDeviceLink snap{};
+        MCHECK(musaMemcpy(&snap, ef.d_link, sizeof(snap), musaMemcpyDeviceToHost));
+        // CQE #0 and #1 are valid (slots 3 and 2 in reverse mock order), CQE #2 has bad QID!
+        snap.mock_inject_bad_qid = 3; // 1-based CQE index 3 => idx == 2
+        MCHECK(musaMemcpy(ef.d_link, &snap, sizeof(snap), musaMemcpyHostToDevice));
+
+        uint32_t cnt = 4;
+        for (uint32_t i = 0; i < cnt; ++i)
+            h_reqs[i] = {10u + i, d_buf2 + size_t(i) * kBlockBytes, 0};
+        MCHECK(musaMemset(d_buf2, 0xCC, size_t(cnt) * kBlockBytes));
+        MCHECK(musaMemcpy(d_reqs2, h_reqs.data(), cnt * sizeof(IoRequest), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_cnt2, &cnt, sizeof(cnt), musaMemcpyHostToDevice));
+
+        IoBatch fb{static_cast<IoLinkDevice*>(ef.d_link), {d_reqs2, d_cnt2, kCap}, d_st2};
+        MCHECK(musaMemcpy(d_batches + 1, &fb, sizeof(fb), musaMemcpyHostToDevice));
+
+        ReadPolicy policy = (pol == 0) ? ReadPolicy::Pipelined : ReadPolicy::Fused;
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Read) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, policy) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+
+        MCHECK(musaMemcpy(&snap, ef.d_link, sizeof(snap), musaMemcpyDeviceToHost));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, cnt * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        MCHECK(musaMemcpy(h_out.data(), d_buf2, size_t(cnt) * kBlockBytes, musaMemcpyDeviceToHost));
+        assert(snap.fault == 1);
+
+        if (pol == 0) {
+            // Pipelined: slots 3 & 2 arrived before fault -> copied & Success; slots 0 & 1 -> TransportError
+            assert(h_st[3].code == IoCode::Success && h_st[2].code == IoCode::Success);
+            assert(h_st[1].code == IoCode::TransportError && h_st[0].code == IoCode::TransportError);
+            for (uint32_t s : {2u, 3u})
+                for (uint32_t k = 0; k < kBlockBytes; k += 257)
+                    assert(h_out[size_t(s) * kBlockBytes + k] == expected_byte(10u + s, k, 3));
+        } else {
+            // Fused: fault aborted wave before copy -> NO slot may claim Success!
+            for (uint32_t i = 0; i < cnt; ++i) {
+                assert(h_st[i].code == IoCode::TransportError);
+                assert(h_out[size_t(i) * kBlockBytes] == 0xCC);
+            }
+        }
+        ef.destroy();
+        printf("[PASS] L2_midwave_fault_no_uncopied_success_%s\n", pol == 0 ? "Pipelined" : "Fused");
+    }
+
     musaStreamDestroy(stream);
     e1.destroy();
     e2.destroy();

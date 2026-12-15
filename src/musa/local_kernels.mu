@@ -41,7 +41,9 @@ __device__ void mock_complete_wave(LocalDeviceLink* d, Operation op, const IoReq
             uint16_t st = uint16_t(ph);
             if (d->mock_inject_err_slot == i + 1u)
                 st |= d->mock_inject_nvme_st;
-            uint16_t qid = d->mock_inject_bad_qid ? uint16_t(d->qid + 9) : uint16_t(d->qid);
+            bool bad_qid = (d->mock_inject_bad_qid == 1u) ||
+                           (d->mock_inject_bad_qid > 1u && idx == d->mock_inject_bad_qid - 1u);
+            uint16_t qid = bad_qid ? uint16_t(d->qid + 9) : uint16_t(d->qid);
             nvme::Completion c{};
             c.sq_head = uint16_t(nvme::ring_advance(pos, 1u, d->depth));
             c.sq_id = qid;
@@ -127,13 +129,16 @@ template <bool Pipelined>
 __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest* reqs,
                                IoStatus* results, uint32_t n, uint16_t base_cid) {
     __shared__ uint32_t s_seen[64]; // 2048 bits
+    __shared__ uint32_t s_ok[64];   // 2048 bits (confirmed Read slots awaiting Fused copy)
     __shared__ uint32_t s_ready_slots[256];
     __shared__ uint32_t s_ready_cnt;
     __shared__ uint32_t s_completed;
     __shared__ uint32_t s_fault;
 
-    for (uint32_t i = threadIdx.x; i < 64u; i += kCtaThreads)
+    for (uint32_t i = threadIdx.x; i < 64u; i += kCtaThreads) {
         s_seen[i] = 0;
+        s_ok[i] = 0;
+    }
     if (threadIdx.x == 0) {
         s_completed = 0;
         s_fault = 0;
@@ -187,22 +192,21 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
                 const uint8_t sct = static_cast<uint8_t>((code_bits >> 8) & 0x07u);
                 if (sc != 0 || sct != 0) {
                     results[slot] = {IoCode::NvmeError, sct, sc, 0};
-                } else {
-                    if (op == Operation::Read && Pipelined)
+                } else if (op == Operation::Read) {
+                    // Never publish IoCode::Success until the 4 KiB page has been copied.
+                    if constexpr (Pipelined)
                         s_ready_slots[batch_ready++] = slot;
+                    else
+                        s_ok[slot >> 5] |= (1u << (slot & 31u));
+                } else {
                     results[slot] = {IoCode::Success, 0, 0, 0};
                 }
             }
             d->cq_head = head;
             d->cq_phase = phase;
             s_ready_cnt = batch_ready;
-            if (Pipelined && op == Operation::Read)
-                d->stats.data_reads += batch_ready;
         }
         __syncthreads();
-
-        if (s_fault)
-            break;
 
         if constexpr (Pipelined) {
             if (op == Operation::Read && s_ready_cnt > 0) {
@@ -211,8 +215,16 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
                     copy_page_cta(reqs[slot].address, slots + slot * kBlockBytes);
                 }
                 __syncthreads();
+                for (uint32_t k = threadIdx.x; k < s_ready_cnt; k += kCtaThreads)
+                    results[s_ready_slots[k]] = {IoCode::Success, 0, 0, 0};
+                if (threadIdx.x == 0)
+                    d->stats.data_reads += s_ready_cnt;
+                __syncthreads();
             }
         }
+
+        if (s_fault)
+            break;
     }
 
     if (s_fault) {
@@ -230,13 +242,21 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
 
     if constexpr (!Pipelined) {
         if (op == Operation::Read) {
+            uint32_t copied = 0;
             for (uint32_t i = 0; i < n; ++i) {
-                if (results[i].code == IoCode::Success)
+                if (s_ok[i >> 5] & (1u << (i & 31u))) {
                     copy_page_cta(reqs[i].address, slots + i * kBlockBytes);
+                    ++copied;
+                }
             }
             __syncthreads();
+            for (uint32_t i = threadIdx.x; i < n; i += kCtaThreads) {
+                if (s_ok[i >> 5] & (1u << (i & 31u)))
+                    results[i] = {IoCode::Success, 0, 0, 0};
+            }
             if (threadIdx.x == 0)
-                d->stats.data_reads += n;
+                d->stats.data_reads += copied;
+            __syncthreads();
         }
     }
 
