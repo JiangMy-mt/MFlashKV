@@ -16,7 +16,7 @@ LOCAL_LIBS := -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa -lpthread
 OBJECTS := $(addprefix $(BUILD)/,host.o batch_kernels.o)
 EXAMPLES := $(addprefix $(BUILD)/,read write)
 LOCAL_LIB := $(LOCAL_BUILD)/libmflashkv_musa_local.a
-LOCAL_TESTS := $(LOCAL_BUILD)/test_local_device_ut $(LOCAL_BUILD)/test_ce_graph_check $(LOCAL_BUILD)/bench_4x4_local
+LOCAL_TESTS := $(LOCAL_BUILD)/test_local_device_ut $(LOCAL_BUILD)/test_ce_graph_check $(LOCAL_BUILD)/bench_4x4_local $(LOCAL_BUILD)/test_hbm_p2p_256b_repro
 
 .PHONY: all local clean
 all: $(BUILD)/libmflashkv_musa.a $(EXAMPLES)
@@ -44,6 +44,8 @@ $(LOCAL_BUILD)/test_local_device_ut: $(ROOT)/tests/musa/test_local_device_ut.mu 
 $(LOCAL_BUILD)/test_ce_graph_check: $(ROOT)/tests/musa/test_ce_graph_check.mu | $(LOCAL_BUILD)
 	$(MUSA)/bin/mcc $(MCCFLAGS) $(CPPFLAGS) -I. $< $(LDFLAGS) -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart $(LDLIBS) -o $@
 $(LOCAL_BUILD)/bench_4x4_local: $(ROOT)/tests/musa/bench_4x4_local.mu $(LOCAL_LIB)
+	$(MUSA)/bin/mcc $(MCCFLAGS) $(CPPFLAGS) -I. $< $(LOCAL_LIB) $(LDFLAGS) $(LOCAL_LIBS) $(LDLIBS) -o $@
+$(LOCAL_BUILD)/test_hbm_p2p_256b_repro: $(ROOT)/tests/musa/test_hbm_p2p_256b_repro.mu $(LOCAL_LIB)
 	$(MUSA)/bin/mcc $(MCCFLAGS) $(CPPFLAGS) -I. $< $(LOCAL_LIB) $(LDFLAGS) $(LOCAL_LIBS) $(LDLIBS) -o $@
 clean:
 	rm -rf $(BUILD) $(LOCAL_BUILD)
