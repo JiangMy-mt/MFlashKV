@@ -26,12 +26,15 @@
 //   0 = PASS (0 corrupted bytes across all rounds)
 //   1 = FAIL (data corruption reproduced or setup/IO error)
 
+#include "local_internal.hpp"
 #include "mflashkv/musa_local.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <musa_runtime.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace mflashkv;
@@ -55,7 +58,7 @@ static uint8_t pattern_byte(uint64_t block_id, uint32_t offset, uint32_t round) 
     return v;
 }
 
-static void print_diagnostic(const uint8_t* got, const uint8_t* exp, uint32_t round) {
+static void print_diagnostic(const char* tag, const uint8_t* got, const uint8_t* exp, uint32_t round) {
     uint32_t bad = 0;
     uint32_t zero_bad = 0;
     uint32_t stale_aa = 0;
@@ -95,8 +98,8 @@ static void print_diagnostic(const uint8_t* got, const uint8_t* exp, uint32_t ro
             periodic_256 = false;
     }
 
-    printf("[ROUND %u] bad_bytes=%u/4096 (zero_overwrites=%u, stale_0xAA=%u) first_diff=%d chunk_periodic_256B=%s\n",
-           round, bad, zero_bad, stale_aa, first_diff, periodic_256 ? "YES" : "NO");
+    printf("[%s | ROUND %u] bad_bytes=%u/4096 (zero_overwrites=%u, stale_0xAA=%u) first_diff=%d chunk_periodic_256B=%s\n",
+           tag, round, bad, zero_bad, stale_aa, first_diff, periodic_256 ? "YES" : "NO");
     printf("  64B-chunk map (.=match, 0=all-0x00, A=all-0xAA, X=partial):\n  %s\n", chunk_map);
     if (bad > 0) {
         printf("  First 256 bytes (16B/row, pre-fill was 0xAA):\n");
@@ -110,9 +113,29 @@ static void print_diagnostic(const uint8_t* got, const uint8_t* exp, uint32_t ro
     }
 }
 
+__global__ void gpu_sleep_and_read_kernel(const uint8_t* raw_slot, uint8_t* out, uint64_t sleep_cycles,
+                                          uint64_t* elapsed_cycles_out) {
+    uint64_t t0 = clock64();
+    if (sleep_cycles > 0) {
+        while (static_cast<uint64_t>(clock64() - t0) < sleep_cycles) {
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const volatile uint32_t* src32 = reinterpret_cast<const volatile uint32_t*>(raw_slot);
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(out);
+    for (uint32_t i = threadIdx.x; i < kBlockBytes / 4u; i += blockDim.x) {
+        dst32[i] = src32[i];
+    }
+    __threadfence_system();
+    if (threadIdx.x == 0 && elapsed_cycles_out) {
+        *elapsed_cycles_out = static_cast<uint64_t>(clock64() - t0);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <gpu_id> <target_index> [qid=1] [block_id=777] [rounds=3]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <gpu_id> <target_index> [qid=1] [block_id=777] [rounds=3] [sleep_sec=0]\n", argv[0]);
         return 2;
     }
     const int gpu = std::atoi(argv[1]);
@@ -120,8 +143,11 @@ int main(int argc, char** argv) {
     const uint32_t qid = (argc > 3) ? static_cast<uint32_t>(std::atoi(argv[3])) : 1u;
     const uint64_t block_id = (argc > 4) ? std::strtoull(argv[4], nullptr, 0) : 777ull;
     const uint32_t rounds = (argc > 5) ? static_cast<uint32_t>(std::atoi(argv[5])) : 3u;
+    const uint32_t sleep_sec = (argc > 6) ? static_cast<uint32_t>(std::atoi(argv[6])) : 0u;
 
     MCHECK(musaSetDevice(gpu));
+    musaDeviceProp prop{};
+    MCHECK(musaGetDeviceProperties(&prop, gpu));
     musaStream_t stream = nullptr;
     MCHECK(musaStreamCreate(&stream));
 
@@ -151,13 +177,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint8_t *d_tx = nullptr, *d_rx = nullptr;
+    detail::LocalDeviceLink dev_snap{};
+    MCHECK(musaMemcpy(&dev_snap, local_device_handle(link), sizeof(dev_snap), musaMemcpyDeviceToHost));
+    uint8_t* d_raw_slot0 = reinterpret_cast<uint8_t*>(dev_snap.data_addr);
+    printf("[SLOT0] hbm_va=%p bar2_dma=0x%llx gpu_clock=%d kHz sleep_sec=%u\n",
+           static_cast<void*>(d_raw_slot0), static_cast<unsigned long long>(dev_snap.data_dma[0]),
+           prop.clockRate, sleep_sec);
+
+    uint8_t *d_tx = nullptr, *d_rx = nullptr, *d_gpu_delayed = nullptr;
+    uint64_t* d_cycles = nullptr;
     IoRequest* d_req = nullptr;
     IoStatus* d_st = nullptr;
     uint32_t* d_cnt = nullptr;
     IoBatch* d_batch = nullptr;
     MCHECK(musaMalloc(&d_tx, kBlockBytes));
     MCHECK(musaMalloc(&d_rx, kBlockBytes));
+    MCHECK(musaMalloc(&d_gpu_delayed, kBlockBytes));
+    MCHECK(musaMalloc(&d_cycles, sizeof(uint64_t)));
     MCHECK(musaMalloc(&d_req, sizeof(IoRequest)));
     MCHECK(musaMalloc(&d_st, sizeof(IoStatus)));
     MCHECK(musaMalloc(&d_cnt, sizeof(uint32_t)));
@@ -195,14 +231,50 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Step 2: Pre-fill HBM rx buffer with 0xAA, then SSD -> GPU HBM (NVMe Read)
+        // Step 2: Pre-fill BOTH raw HBM DMA slot0 (where SSD DMAs!) AND d_rx with 0xAA,
+        // then trigger SSD -> GPU HBM (NVMe Read)
+        MCHECK(musaMemset(d_raw_slot0, 0xAA, kBlockBytes));
         MCHECK(musaMemset(d_rx, 0xAA, kBlockBytes));
         MCHECK(musaDeviceSynchronize());
         IoRequest rreq{block_id, d_rx, 0};
         MCHECK(musaMemcpy(d_req, &rreq, sizeof(rreq), musaMemcpyHostToDevice));
-        if (submit_local_batches(d_batch, 1, stream, Operation::Read) != 0 ||
-            finish_local_batches(d_batch, 1, stream, ReadPolicy::Fused) != 0) {
-            fprintf(stderr, "[ERROR] Read launch failed on round %u\n", r);
+
+        if (submit_local_batches(d_batch, 1, stream, Operation::Read) != 0) {
+            fprintf(stderr, "[ERROR] Read submit failed on round %u\n", r);
+            failed_rounds++;
+            break;
+        }
+
+        if (sleep_sec > 0) {
+            // Ensure SQ doorbell has been rung and submit kernel has exited completely.
+            MCHECK(musaStreamSynchronize(stream));
+
+            // (A) CPU sleep BEFORE any GPU thread or CE reads raw_slot0 or CQ
+            printf("[SLEEP-TEST A] SQDB rung; CPU sleeping %u s BEFORE any read of HBM slot0...\n", sleep_sec);
+            fflush(stdout);
+            sleep(sleep_sec);
+            MCHECK(musaMemcpy(h_got.data(), d_raw_slot0, kBlockBytes, musaMemcpyDeviceToHost));
+            print_diagnostic("AFTER_CPU_SLEEP_CE_RAW_SLOT0", h_got.data(), h_exp.data(), r);
+
+            // (B) GPU in-kernel busy-wait sleep (`clock64()`) + system-fenced volatile load of raw_slot0
+            const uint64_t target_cycles =
+                static_cast<uint64_t>(sleep_sec) * static_cast<uint64_t>(prop.clockRate > 0 ? prop.clockRate : 1000000) * 1000ULL;
+            MCHECK(musaMemset(d_gpu_delayed, 0xEE, kBlockBytes));
+            auto t_gpu0 = std::chrono::steady_clock::now();
+            gpu_sleep_and_read_kernel<<<1, 256, 0, stream>>>(d_raw_slot0, d_gpu_delayed, target_cycles, d_cycles);
+            MCHECK(musaStreamSynchronize(stream));
+            double gpu_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gpu0).count();
+            uint64_t h_cycles = 0;
+            MCHECK(musaMemcpy(&h_cycles, d_cycles, sizeof(h_cycles), musaMemcpyDeviceToHost));
+            printf("[SLEEP-TEST B] GPU kernel spun %llu cycles (wall=%.1f ms) then volatile-read raw_slot0:\n",
+                   static_cast<unsigned long long>(h_cycles), gpu_ms);
+            MCHECK(musaMemcpy(h_got.data(), d_gpu_delayed, kBlockBytes, musaMemcpyDeviceToHost));
+            print_diagnostic("AFTER_GPU_SLEEP_VOLATILE_RAW_SLOT0", h_got.data(), h_exp.data(), r);
+        }
+
+        if (finish_local_batches(d_batch, 1, stream, ReadPolicy::Fused) != 0) {
+            fprintf(stderr, "[ERROR] Read finish failed on round %u\n", r);
             failed_rounds++;
             break;
         }
@@ -217,7 +289,18 @@ int main(int argc, char** argv) {
         }
 
         MCHECK(musaMemcpy(h_got.data(), d_rx, kBlockBytes, musaMemcpyDeviceToHost));
-        print_diagnostic(h_got.data(), h_exp.data(), r);
+        print_diagnostic("FINISH_BATCH_DRX", h_got.data(), h_exp.data(), r);
+
+        if (sleep_sec > 0) {
+            // (C) Extra CPU sleep AFTER finish_local_batches (after CQE drained & CQDB rung), then re-read raw_slot0
+            printf("[SLEEP-TEST C] finish_local_batches done; CPU sleeping another %u s then re-reading raw_slot0...\n",
+                   sleep_sec);
+            fflush(stdout);
+            sleep(sleep_sec);
+            MCHECK(musaMemcpy(h_got.data(), d_raw_slot0, kBlockBytes, musaMemcpyDeviceToHost));
+            print_diagnostic("POST_FINISH_CPU_SLEEP_RAW_SLOT0", h_got.data(), h_exp.data(), r);
+        }
+
         if (std::memcmp(h_got.data(), h_exp.data(), kBlockBytes) != 0)
             ++failed_rounds;
     }
@@ -229,6 +312,8 @@ int main(int argc, char** argv) {
 
     musaFree(d_tx);
     musaFree(d_rx);
+    musaFree(d_gpu_delayed);
+    musaFree(d_cycles);
     musaFree(d_req);
     musaFree(d_st);
     musaFree(d_cnt);

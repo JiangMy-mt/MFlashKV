@@ -10,7 +10,7 @@
 #   6. Independently reads the FUA-written block via CPU (/dev/nvmeXn1) to prove GPU HBM -> SSD Write was 100% intact
 #
 # Usage (must run as root / sudo):
-#   sudo ./tools/repro_hbm_p2p_256b.sh <GPU_ID> <GPU_BDF> <NVME_BDF> <NVME_SERIAL> [BLOCK_ID=777] [ROUNDS=3]
+#   sudo ./tools/repro_hbm_p2p_256b.sh <GPU_ID> <GPU_BDF> <NVME_BDF> <NVME_SERIAL> [BLOCK_ID=777] [ROUNDS=3] [SLEEP_SEC=0]
 #
 # Example on 10.20.32.17:
 #   Same-Switch  (REPRO FAIL): sudo ./tools/repro_hbm_p2p_256b.sh 0 0000:18:00.0 0000:1a:00.0 S63UN30L201378
@@ -29,6 +29,7 @@ NVME_BDF="${3:?Missing NVME_BDF e.g. 0000:1a:00.0}"
 NVME_SN="${4:?Missing NVME_SERIAL e.g. S63UN30L201378}"
 BLOCK_ID="${5:-777}"
 ROUNDS="${6:-3}"
+SLEEP_SEC="${7:-0}"
 DEPTH="${DEPTH:-256}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +45,7 @@ echo "======================================================================"
 echo "MFlashKV HBM P2P 256B Periodic Corruption Reproducer"
 echo "  GPU:  id=$GPU_ID bdf=$GPU_BDF"
 echo "  NVMe: bdf=$NVME_BDF serial=$NVME_SN"
-echo "  Test: block=$BLOCK_ID rounds=$ROUNDS depth=$DEPTH"
+echo "  Test: block=$BLOCK_ID rounds=$ROUNDS sleep_sec=$SLEEP_SEC depth=$DEPTH"
 echo "======================================================================"
 
 echo "=== [1/6] PCIe Topology & Link Parameters ==="
@@ -109,7 +110,7 @@ grep -q "HBM READY" /tmp/repro_hbm_owner.log || { echo "ERROR: target_hbm_musa f
 
 echo "=== [4/6] Run test_hbm_p2p_256b_repro ($TOPO) ==="
 set +e
-"$REPRO_BIN" "$GPU_ID" 0 1 "$BLOCK_ID" "$ROUNDS"
+"$REPRO_BIN" "$GPU_ID" 0 1 "$BLOCK_ID" "$ROUNDS" "$SLEEP_SEC"
 REPRO_RC=$?
 set -e
 
