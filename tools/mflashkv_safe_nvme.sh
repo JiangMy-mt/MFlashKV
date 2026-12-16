@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# MFlashKV Safe Unbind / Rebind Helper (M1.0)
+# MFlashKV Safe Unbind / Rebind Helper (fail-closed)
 # Usage:
-#   mflashkv_safe_nvme.sh unbind <PCI_BDF> [EXPECTED_SERIAL]
+#   mflashkv_safe_nvme.sh unbind <PCI_BDF> <EXPECTED_SERIAL>
 #   mflashkv_safe_nvme.sh rebind <PCI_BDF>
 set -euo pipefail
 
@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 case "$ACTION" in
   unbind)
+    [ -n "$SN" ] || { echo "ERROR: EXPECTED_SERIAL is mandatory for unbind" >&2; exit 1; }
     "$SCRIPT_DIR/mflashkv_disk_preflight.sh" "$BDF" "$SN"
     if [ -e "/sys/bus/pci/devices/$BDF/driver" ]; then
       DRV=$(basename "$(readlink -f "/sys/bus/pci/devices/$BDF/driver")")
@@ -34,13 +35,9 @@ case "$ACTION" in
     else
       echo "[SAFE_NVME] $BDF already bound to $(basename "$(readlink -f "/sys/bus/pci/devices/$BDF/driver")")"
     fi
-    if [ -e /dev/mflashkv_target ]; then
-      PERM=$(stat -c '%a' /dev/mflashkv_target)
-      [ "$PERM" = "600" ] || echo "[WARN] /dev/mflashkv_target mode=$PERM (expected 600)"
-    fi
     ;;
   *)
-    echo "Usage: $0 <unbind|rebind> <PCI_BDF> [EXPECTED_SERIAL]" >&2
+    echo "Usage: $0 <unbind|rebind> <PCI_BDF> <EXPECTED_SERIAL>" >&2
     exit 2
     ;;
 esac

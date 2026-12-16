@@ -301,6 +301,76 @@ void test_12_post_failure_sticky() {
     printf("[PASS] 12_post_failure_sticky\n");
 }
 
+void test_13_fused_midwave_dup_cid_no_uncopied_success() {
+    for (bool pipelined : {true, false}) {
+        QueueGeometry g{1, 1, 256, 512, 0, 512};
+        QueueState st{};
+        FakeTransport tr(512, 256, 1);
+        tr.inject_dup_cid = true;
+        std::vector<uint8_t> bufs(2 * kBlockBytes, 0xCC);
+        IoRequest reqs[2] = {{1, bufs.data(), 0}, {2, bufs.data() + kBlockBytes, 0}};
+        IoStatus sts[2] = {{IoCode::Success, 0, 0, 0}, {IoCode::Success, 0, 0, 0}};
+        assert(!execute_batch(g, st, tr, Operation::Read, reqs, 2, sts, 100, pipelined));
+        assert(st.fault == 1);
+        if (pipelined) {
+            assert(sts[0].code == IoCode::Success);
+            assert(std::memcmp(bufs.data(), tr.disk[1].data(), kBlockBytes) == 0);
+            assert(sts[1].code == IoCode::TransportError);
+        } else {
+            assert(sts[0].code == IoCode::TransportError);
+            assert(sts[1].code == IoCode::TransportError);
+            assert(bufs[0] == 0xCC && bufs[kBlockBytes] == 0xCC);
+        }
+    }
+    printf("[PASS] 13_fused_midwave_dup_cid_no_uncopied_success\n");
+}
+
+void test_14_cross_wave_nvme_error_and_reused_results() {
+    QueueGeometry g{1, 1, 256, 512, 0, 1024};
+    QueueState st{};
+    FakeTransport tr(1024, 256, 1);
+    constexpr uint32_t kN = 260;
+    std::vector<uint8_t> bufs(kN * kBlockBytes, 0x77);
+    std::vector<IoRequest> reqs(kN);
+    std::vector<IoStatus> sts(kN, {IoCode::Success, 0, 0, 0}); // stale Success from previous replay
+
+    // (a) Invalid block in wave 0 clears trailing wave entries (255..259) to NotCompleted
+    for (uint32_t i = 0; i < kN; ++i) reqs[i] = {i, bufs.data() + i * kBlockBytes, 0};
+    reqs[0].block_id = 9999;
+    assert(!execute_batch(g, st, tr, Operation::Read, reqs.data(), kN, sts.data(), 100));
+    assert(st.fault == 0);
+    for (uint32_t i = 0; i < kN; ++i)
+        assert(sts[i].code == IoCode::NotCompleted);
+
+    // (b) NvmeError in wave 0 stops wave 1 without faulting link; wave 1 remains NotCompleted and un-written
+    for (uint32_t i = 0; i < kN; ++i) {
+        reqs[i] = {i, bufs.data() + i * kBlockBytes, 0};
+        sts[i] = {IoCode::Success, 0, 0, 0};
+    }
+    std::vector<std::vector<uint8_t>> orig_tail_disk(tr.disk.begin() + 255, tr.disk.begin() + kN);
+    tr.inject_nvme_err_slot = 5;
+    assert(execute_batch(g, st, tr, Operation::Write, reqs.data(), kN, sts.data(), 100));
+    assert(st.fault == 0);
+    assert(sts[5].code == IoCode::NvmeError);
+    assert(sts[0].code == IoCode::Success && sts[254].code == IoCode::Success);
+    for (uint32_t i = 255; i < kN; ++i) {
+        assert(sts[i].code == IoCode::NotCompleted);
+        assert(tr.disk[i] == orig_tail_disk[i - 255]);
+    }
+
+    // (c) Transport fault in wave 0 leaves unsubmitted wave 1 as NotCompleted (not TransportError)
+    tr.inject_nvme_err_slot = -1;
+    tr.inject_wrong_qid = true;
+    for (uint32_t i = 0; i < kN; ++i) sts[i] = {IoCode::Success, 0, 0, 0};
+    assert(!execute_batch(g, st, tr, Operation::Read, reqs.data(), kN, sts.data(), 100));
+    assert(st.fault == 1);
+    for (uint32_t i = 0; i < 255; ++i)
+        assert(sts[i].code == IoCode::TransportError);
+    for (uint32_t i = 255; i < kN; ++i)
+        assert(sts[i].code == IoCode::NotCompleted);
+    printf("[PASS] 14_cross_wave_nvme_error_and_reused_results\n");
+}
+
 } // namespace
 
 int main() {
@@ -316,6 +386,8 @@ int main() {
     test_10_timeout_fault();
     test_11_fused_vs_pipelined_and_multilink();
     test_12_post_failure_sticky();
-    printf("ALL 12/12 LAYER-1 HOST PROTOCOL TESTS PASSED!\n");
+    test_13_fused_midwave_dup_cid_no_uncopied_success();
+    test_14_cross_wave_nvme_error_and_reused_results();
+    printf("ALL 14/14 LAYER-1 HOST PROTOCOL TESTS PASSED!\n");
     return 0;
 }

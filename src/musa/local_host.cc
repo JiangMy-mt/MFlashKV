@@ -87,7 +87,11 @@ int open_local_link(const LocalLinkOptions& o, LocalLink** out) {
 
     auto fail_cleanup = [&](int rc) {
         LocalLink* p = owner.release();
-        (void)close_local_link(&p);
+        int crc = close_local_link(&p);
+        if (crc == kProcessExitRequired) {
+            // Retain mappings/fd in-process and require process exit before target STOP.
+            return kProcessExitRequired;
+        }
         return rc;
     };
 
@@ -218,37 +222,69 @@ int close_local_link(LocalLink** plink) {
     LocalLink* l = *plink;
     if (!l)
         return 0;
-    *plink = nullptr;
 
     l->lifecycle = LinkLifecycle::Closing;
-    int first_err = 0;
-    auto record = [&](int rc) { if (rc && !first_err) first_err = rc; };
 
-    record(map_musa_err(musaSetDevice(l->gpu)));
+    // 1. Ensure all GPU work touching mapped doorbells/queues/slots has stopped.
+    //    If device sync fails, mappings and target_fd MUST remain alive until process exit.
     if (l->device) {
-        record(map_musa_err(musaDeviceSynchronize()));
-        record(map_musa_err(musaFree(l->device)));
+        if (musaSetDevice(l->gpu) != musaSuccess || musaDeviceSynchronize() != musaSuccess) {
+            l->lifecycle = LinkLifecycle::RecoveryRequired;
+            return kProcessExitRequired;
+        }
+        if (musaFree(l->device) != musaSuccess) {
+            l->lifecycle = LinkLifecycle::RecoveryRequired;
+            return kProcessExitRequired;
+        }
         l->device = nullptr;
+    } else if (!l->mappings.empty() || l->hbm_ipc_ptr) {
+        if (musaSetDevice(l->gpu) != musaSuccess || musaDeviceSynchronize() != musaSuccess) {
+            l->lifecycle = LinkLifecycle::RecoveryRequired;
+            return kProcessExitRequired;
+        }
     }
+
+    // 2. Unregister MUSA host mappings and unmap VMAs before closing target_fd.
+    //    On failure, keep *plink populated so caller retains ownership or exits on -EOWNERDEAD.
     while (!l->mappings.empty()) {
-        auto m = l->mappings.back();
+        auto& m = l->mappings.back();
+        if (m.registered) {
+            if (musaHostUnregister(m.host) != musaSuccess) {
+                l->lifecycle = LinkLifecycle::RecoveryRequired;
+                return kProcessExitRequired;
+            }
+            m.registered = false;
+        }
+        if (m.host) {
+            if (munmap(m.host, m.bytes) != 0) {
+                l->lifecycle = LinkLifecycle::RecoveryRequired;
+                return kProcessExitRequired;
+            }
+            m.host = nullptr;
+        }
         l->mappings.pop_back();
-        if (m.registered)
-            record(map_musa_err(musaHostUnregister(m.host)));
-        if (m.host && munmap(m.host, m.bytes) != 0)
-            record(-errno);
     }
+
     if (l->hbm_ipc_ptr) {
-        record(map_musa_err(musaIpcCloseMemHandle(l->hbm_ipc_ptr)));
+        if (musaIpcCloseMemHandle(l->hbm_ipc_ptr) != musaSuccess) {
+            l->lifecycle = LinkLifecycle::RecoveryRequired;
+            return kProcessExitRequired;
+        }
         l->hbm_ipc_ptr = nullptr;
     }
+
     if (l->target_fd >= 0) {
-        if (close(l->target_fd) != 0)
-            record(-errno);
+        if (close(l->target_fd) != 0) {
+            int err = -errno;
+            l->lifecycle = LinkLifecycle::RecoveryRequired;
+            return err ? err : -EIO;
+        }
         l->target_fd = -1;
     }
+
+    *plink = nullptr;
     delete l;
-    return first_err;
+    return 0;
 }
 
 int submit_local_batches(const IoBatch* d_batches, uint32_t num_batches, musaStream_t stream, Operation op) {

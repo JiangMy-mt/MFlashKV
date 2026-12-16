@@ -125,14 +125,21 @@ __device__ bool submit_wave_cta(LocalDeviceLink* d, Operation op, const IoReques
     return true;
 }
 
+enum class WaveOutcome : uint32_t {
+    Success = 0,
+    NvmeError = 1,
+    TransportError = 2,
+};
+
 template <bool Pipelined>
-__device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest* reqs,
-                               IoStatus* results, uint32_t n, uint16_t base_cid) {
+__device__ WaveOutcome drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest* reqs,
+                                      IoStatus* results, uint32_t n, uint16_t base_cid) {
     __shared__ uint32_t s_seen[64]; // 2048 bits
     __shared__ uint32_t s_ok[64];   // 2048 bits (confirmed Read slots awaiting Fused copy)
     __shared__ uint32_t s_ready_slots[256];
     __shared__ uint32_t s_ready_cnt;
     __shared__ uint32_t s_completed;
+    __shared__ uint32_t s_nvme_err;
     __shared__ uint32_t s_fault;
 
     for (uint32_t i = threadIdx.x; i < 64u; i += kCtaThreads) {
@@ -141,6 +148,7 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
     }
     if (threadIdx.x == 0) {
         s_completed = 0;
+        s_nvme_err = 0;
         s_fault = 0;
     }
     __syncthreads();
@@ -192,6 +200,7 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
                 const uint8_t sct = static_cast<uint8_t>((code_bits >> 8) & 0x07u);
                 if (sc != 0 || sct != 0) {
                     results[slot] = {IoCode::NvmeError, sct, sc, 0};
+                    s_nvme_err = 1;
                 } else if (op == Operation::Read) {
                     // Never publish IoCode::Success until the 4 KiB page has been copied.
                     if constexpr (Pipelined)
@@ -237,7 +246,7 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
                 results[i] = {IoCode::TransportError, 0, 0, 0};
         }
         __syncthreads();
-        return false;
+        return WaveOutcome::TransportError;
     }
 
     if constexpr (!Pipelined) {
@@ -266,7 +275,7 @@ __device__ bool drain_wave_cta(LocalDeviceLink* d, Operation op, const IoRequest
         ++d->stats.cq_doorbells;
     }
     __syncthreads();
-    return true;
+    return s_nvme_err ? WaveOutcome::NvmeError : WaveOutcome::Success;
 }
 
 __global__ void submit_local_kernel(const IoBatch* batches, uint32_t num_batches, Operation op) {
@@ -278,33 +287,27 @@ __global__ void submit_local_kernel(const IoBatch* batches, uint32_t num_batches
         return;
 
     const uint32_t count = b.requests.count ? *b.requests.count : 0u;
-    if (count == 0) {
+    const uint32_t limit = (count < b.requests.capacity) ? count : b.requests.capacity;
+    const IoCode init_code = d->fault ? IoCode::TransportError : IoCode::NotCompleted;
+    for (uint32_t i = threadIdx.x; i < limit; i += kCtaThreads)
+        b.results[i] = {init_code, 0, 0, 0};
+    __syncthreads();
+
+    if (count == 0 || count > b.requests.capacity || d->fault) {
         if (threadIdx.x == 0) {
             d->wave_pending = 0;
             d->wave_total = 0;
         }
         return;
     }
-    if (count > b.requests.capacity) {
-        for (uint32_t i = threadIdx.x; i < b.requests.capacity; i += kCtaThreads)
-            b.results[i] = {IoCode::NotCompleted, 0, 0, 0};
-        if (threadIdx.x == 0)
-            d->wave_pending = 0;
-        return;
-    }
-    if (d->fault) {
-        for (uint32_t i = threadIdx.x; i < count; i += kCtaThreads)
-            b.results[i] = {IoCode::TransportError, 0, 0, 0};
-        if (threadIdx.x == 0)
-            d->wave_pending = 0;
-        return;
-    }
 
     const uint32_t n = nvme::wave_size(count, d->depth);
     uint16_t base_cid = 0;
     if (!submit_wave_cta(d, op, b.requests.items, b.results, n, &base_cid)) {
-        if (threadIdx.x == 0)
+        if (threadIdx.x == 0) {
             d->wave_pending = 0;
+            d->wave_total = 0;
+        }
         return;
     }
     if (threadIdx.x == 0) {
@@ -329,12 +332,12 @@ __global__ void finish_local_kernel(const IoBatch* batches, uint32_t num_batches
     const uint32_t total = d->wave_total;
     uint32_t done = 0;
 
-    // 1. Drain the first wave launched during submit_local_batches
+    // 1. Drain the first wave launched during submit_local_batches.
+    //    Per API_IOLINK contract, any wave-level NvmeError or TransportError
+    //    stops subsequent waves; unsubmitted trailing requests stay NotCompleted.
     const uint32_t first_n = d->wave_count;
     const uint16_t first_cid = d->wave_base_cid;
-    if (!drain_wave_cta<Pipelined>(d, op, b.requests.items, b.results, first_n, first_cid)) {
-        for (uint32_t i = first_n + threadIdx.x; i < total; i += kCtaThreads)
-            b.results[i] = {IoCode::TransportError, 0, 0, 0};
+    if (drain_wave_cta<Pipelined>(d, op, b.requests.items, b.results, first_n, first_cid) != WaveOutcome::Success) {
         if (threadIdx.x == 0)
             d->wave_pending = 0;
         return;
@@ -350,9 +353,8 @@ __global__ void finish_local_kernel(const IoBatch* batches, uint32_t num_batches
                 d->wave_pending = 0;
             return;
         }
-        if (!drain_wave_cta<Pipelined>(d, op, b.requests.items + done, b.results + done, n, base_cid)) {
-            for (uint32_t i = done + n + threadIdx.x; i < total; i += kCtaThreads)
-                b.results[i] = {IoCode::TransportError, 0, 0, 0};
+        if (drain_wave_cta<Pipelined>(d, op, b.requests.items + done, b.results + done, n, base_cid) !=
+            WaveOutcome::Success) {
             if (threadIdx.x == 0)
                 d->wave_pending = 0;
             return;

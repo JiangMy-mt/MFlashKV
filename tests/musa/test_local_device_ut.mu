@@ -89,7 +89,7 @@ int main() {
     assert(e1.init(1, 256) == 0);
     assert(e2.init(2, 256) == 0);
 
-    constexpr uint32_t kCap = 300;
+    constexpr uint32_t kCap = 540;
     uint8_t *d_buf1 = nullptr, *d_buf2 = nullptr, *d_alt = nullptr;
     IoRequest *d_reqs1 = nullptr, *d_reqs2 = nullptr;
     IoStatus *d_st1 = nullptr, *d_st2 = nullptr;
@@ -310,6 +310,101 @@ int main() {
         }
         ef.destroy();
         printf("[PASS] L2_midwave_fault_no_uncopied_success_%s\n", pol == 0 ? "Pipelined" : "Fused");
+    }
+
+    // 7. Cross-wave contract on reused results array (count=257 & 520, depth=256):
+    //    (a) Wave-0 / mid-wave invalid request resets trailing reused results to NotCompleted
+    //    (b) Wave-0 NvmeError drains wave 0, keeps link healthy, stops wave 1 (NotCompleted & disk untouched)
+    //    (c) Wave-0 TransportError faults link, marks wave-0 pending TransportError, keeps unsubmitted wave 1 NotCompleted
+    {
+        MockEnv ec;
+        assert(ec.init(5, 256) == 0);
+        IoBatch cb{static_cast<IoLinkDevice*>(ec.d_link), {d_reqs2, d_cnt2, kCap}, d_st2};
+        MCHECK(musaMemcpy(d_batches + 1, &cb, sizeof(cb), musaMemcpyHostToDevice));
+
+        // First run a 520-block read so results[0..519] all hold Success (plus sentinel at 520)
+        uint32_t n520 = 520;
+        for (uint32_t i = 0; i < n520; ++i)
+            h_reqs[i] = {i % 900u, d_buf2 + size_t(i % 260u) * kBlockBytes, 0};
+        IoStatus sentinel{IoCode::NvmeError, 7, 9, 0};
+        MCHECK(musaMemcpy(d_st2 + n520, &sentinel, sizeof(sentinel), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_reqs2, h_reqs.data(), n520 * sizeof(IoRequest), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_cnt2, &n520, sizeof(n520), musaMemcpyHostToDevice));
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Read) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, ReadPolicy::Pipelined) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, (n520 + 1) * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        for (uint32_t i = 0; i < n520; ++i) assert(h_st[i].code == IoCode::Success);
+        assert(h_st[n520].code == IoCode::NvmeError && h_st[n520].nvme_sct == 7 && h_st[n520].nvme_sc == 9);
+
+        // (a1) Reuse d_st2 with count=257 and invalid block_id in wave 0 -> all 0..256 must be NotCompleted
+        uint32_t n257 = 257;
+        for (uint32_t i = 0; i < n257; ++i)
+            h_reqs[i] = {i, d_buf2 + size_t(i) * kBlockBytes, 0};
+        h_reqs[0].block_id = 999999; // OOB
+        MCHECK(musaMemcpy(d_reqs2, h_reqs.data(), n257 * sizeof(IoRequest), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_cnt2, &n257, sizeof(n257), musaMemcpyHostToDevice));
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Read) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, ReadPolicy::Pipelined) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, n257 * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        for (uint32_t i = 0; i < n257; ++i) assert(h_st[i].code == IoCode::NotCompleted);
+
+        // (a2) Reuse d_st2 with count=520 and invalid address in wave 1 (index 256) -> wave 0 succeeds, waves 1+2 NotCompleted
+        for (uint32_t i = 0; i < n520; ++i)
+            h_reqs[i] = {i % 900u, d_buf2 + size_t(i % 260u) * kBlockBytes, 0};
+        h_reqs[256].address = nullptr;
+        MCHECK(musaMemcpy(d_reqs2, h_reqs.data(), n520 * sizeof(IoRequest), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_cnt2, &n520, sizeof(n520), musaMemcpyHostToDevice));
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Read) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, ReadPolicy::Pipelined) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, (n520 + 1) * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        for (uint32_t i = 0; i < 255; ++i) assert(h_st[i].code == IoCode::Success);
+        for (uint32_t i = 255; i < n520; ++i) assert(h_st[i].code == IoCode::NotCompleted);
+        assert(h_st[n520].code == IoCode::NvmeError && h_st[n520].nvme_sct == 7 && h_st[n520].nvme_sc == 9);
+
+        // (b) Write count=257 with wave-0 NvmeError -> wave 0 drains, link healthy, wave 1 NotCompleted & disk untouched
+        std::vector<uint8_t> disk_before(2 * kBlockBytes), disk_after(2 * kBlockBytes);
+        MCHECK(musaMemcpy(disk_before.data(), static_cast<uint8_t*>(ec.d_disk) + 255 * kBlockBytes,
+                          2 * kBlockBytes, musaMemcpyDeviceToHost));
+        MCHECK(musaMemset(d_buf2, 0x33, size_t(n257) * kBlockBytes));
+        for (uint32_t i = 0; i < n257; ++i)
+            h_reqs[i] = {i, d_buf2 + size_t(i) * kBlockBytes, 0};
+        LocalDeviceLink snap{};
+        MCHECK(musaMemcpy(&snap, ec.d_link, sizeof(snap), musaMemcpyDeviceToHost));
+        snap.mock_inject_err_slot = 3; // slot 2 in wave 0 gets NvmeError
+        snap.mock_inject_nvme_st = uint16_t((0x02u << 9) | (0x81u << 1));
+        MCHECK(musaMemcpy(ec.d_link, &snap, sizeof(snap), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_reqs2, h_reqs.data(), n257 * sizeof(IoRequest), musaMemcpyHostToDevice));
+        MCHECK(musaMemcpy(d_cnt2, &n257, sizeof(n257), musaMemcpyHostToDevice));
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Write) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, ReadPolicy::Fused) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+        MCHECK(musaMemcpy(&snap, ec.d_link, sizeof(snap), musaMemcpyDeviceToHost));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, n257 * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        MCHECK(musaMemcpy(disk_after.data(), static_cast<uint8_t*>(ec.d_disk) + 255 * kBlockBytes,
+                          2 * kBlockBytes, musaMemcpyDeviceToHost));
+        assert(snap.fault == 0);
+        assert(h_st[2].code == IoCode::NvmeError && h_st[0].code == IoCode::Success && h_st[254].code == IoCode::Success);
+        assert(h_st[255].code == IoCode::NotCompleted && h_st[256].code == IoCode::NotCompleted);
+        assert(std::memcmp(disk_before.data(), disk_after.data(), 2 * kBlockBytes) == 0);
+
+        // (c) Wave-0 TransportError with count=257 -> wave 0 TransportError, unsubmitted wave 1 stays NotCompleted
+        snap.mock_inject_err_slot = 0;
+        snap.mock_inject_bad_qid = 1;
+        MCHECK(musaMemcpy(ec.d_link, &snap, sizeof(snap), musaMemcpyHostToDevice));
+        assert(submit_local_batches(d_batches + 1, 1, stream, Operation::Read) == 0);
+        assert(finish_local_batches(d_batches + 1, 1, stream, ReadPolicy::Fused) == 0);
+        MCHECK(musaStreamSynchronize(stream));
+        MCHECK(musaMemcpy(&snap, ec.d_link, sizeof(snap), musaMemcpyDeviceToHost));
+        MCHECK(musaMemcpy(h_st.data(), d_st2, n257 * sizeof(IoStatus), musaMemcpyDeviceToHost));
+        assert(snap.fault == 1);
+        for (uint32_t i = 0; i < 255; ++i) assert(h_st[i].code == IoCode::TransportError);
+        assert(h_st[255].code == IoCode::NotCompleted && h_st[256].code == IoCode::NotCompleted);
+
+        ec.destroy();
+        printf("[PASS] L2_cross_wave_reused_results_and_nvme_error_stop\n");
     }
 
     musaStreamDestroy(stream);

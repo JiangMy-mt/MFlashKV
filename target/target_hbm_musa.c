@@ -88,9 +88,7 @@ int main(int argc, char **argv) {
     if (!probe) {
         index = parse_num(argv[2], MFLASHKV_MAX_TARGETS - 1);
         if (index < 0) return 2;
-        if (argc == 3) {
-            for (i = 0; i < MFLASHKV_QPS; ++i) selected[i] = true;
-        } else {
+        if (argc > 3) {
             for (int n = 3; n < argc; ++n) {
                 int qid = parse_num(argv[n], MFLASHKV_QPS);
                 if (qid <= 0 || selected[qid - 1]) return 2;
@@ -119,12 +117,28 @@ int main(int argc, char **argv) {
     }
 
     if (!probe) {
-        fd = open("/dev/mflashkv_target", O_RDWR | O_CLOEXEC);
-        if (fd < 0) { perror("open /dev/mflashkv_target"); return 1; }
+        const char *dev_path = getenv("MFLASHKV_TARGET_DEVICE");
+        fd = open(dev_path ? dev_path : "/dev/mflashkv_target", O_RDWR | O_CLOEXEC);
+        if (fd < 0) { perror("open target"); return 1; }
+        if (argc == 3) {
+            memset(&req, 0, sizeof(req));
+            req.index = (unsigned)index;
+            req.qid = 1;
+            if (ioctl(fd, MFLASHKV_QUERY, &req) != 0) {
+                perror("query target queues");
+                goto cleanup;
+            }
+            if (!req.initialized_qps || req.initialized_qps > MFLASHKV_QPS) {
+                fprintf(stderr, "invalid initialized queue count: %u\n", req.initialized_qps);
+                goto cleanup;
+            }
+            for (i = 0; i < req.initialized_qps; ++i) selected[i] = true;
+        }
     }
 
     for (i = 0; i < MFLASHKV_QPS; ++i) {
         if (!selected[i]) continue;
+        if (stopping) goto cleanup;
         struct mflashkv_hbm_request h = { .index = (unsigned)index, .qid = i + 1, .dma_buf_fd = -1, .reserved = 0 };
         if (!rt_ok(musaMalloc(&buffers[i], bytes), "musaMalloc HBM") ||
             !rt_ok(musaMemset(buffers[i], 0, MFLASHKV_QUEUE_BYTES), "zero HBM SQ/CQ") ||
@@ -168,19 +182,22 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    /* Never release the MUSA HBM allocation while SSD DMA could still reference it.
+     * Mirror upstream target_hbm.c: keep retrying STOP (with ENODEV meaning already stopped)
+     * so mappings and allocations stay alive until the controller is confirmed stopped. */
     if (bound) {
         memset(&req, 0, sizeof(req));
         req.index = (unsigned)index;
-        int retries = 0;
         while (ioctl(fd, MFLASHKV_STOP, &req) != 0) {
             if (errno == ENODEV) break;
-            if (++retries > 30) { perror("HBM stop timed out; retaining allocation"); break; }
-            usleep(200000);
+            perror("HBM stop failed; allocation retained, retrying");
+            sleep(1);
         }
     }
     if (fd >= 0) close(fd);
     if (export_fd >= 0) close(export_fd);
     for (i = 0; i < MFLASHKV_QPS; ++i)
-        if (buffers[i]) musaFree(buffers[i]);
+        if (buffers[i])
+            if (!rt_ok(musaFree(buffers[i]), "musaFree HBM")) result = 1;
     return result;
 }
