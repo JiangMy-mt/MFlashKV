@@ -21,7 +21,7 @@ All transports allocate DRAM data slots in physically contiguous 1 MiB chunks, p
 | Build | `make target TRANSPORT=verbs` | `make target TRANSPORT=urma` |
 | `hca` | `mlx5` RoCEv2 NIC on the SSD host | CPU URMA device that exports all target segments on the Ascend host |
 | Endpoint selector | `gid_index` and `port` on that NIC | `urma_eid` on that CPU device |
-| Queues and data slots | DRAM or GPU HBM. Use DRAM for MUSA. | DRAM at queue depth 256 for the AIV initiator |
+| Queues and data slots | DRAM or GPU HBM. MUSA RoCE defaults to DRAM; HBM is experimental. | DRAM at queue depth 256 for the AIV initiator |
 | Connect | `target_ctl prepare`, exchange peer files, `target_ctl connect` | `target_ctl prepare-urma`, open the exported endpoint on the same host |
 
 ## CUDA / local
@@ -48,7 +48,39 @@ For the verbs target, both `target_ctl prepare` and `target_ctl query` create en
 
 ### Verbs target with HBM
 
-For GPU-backed queues and slots, build with `make target-hbm` and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA IPC on that GPU. A DMA-BUF supplied without an IPC handle can serve a RoCE QID. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
+For GPU-backed queues and slots, build with `make target-hbm` (CUDA) or `make target-hbm-musa` (MUSA) and add `hbm=1` when loading the module. Run `target/target_hbm "$TARGET_GPU" 0 1` (or `target/target_hbm_musa "$TARGET_GPU" 0 1` for MUSA local HBM) for QID 1 or omit the QID list to select all initialized queues on controller 0. Wait for `HBM READY` before opening the links. Local HBM access uses CUDA or MUSA IPC on that GPU. A DMA-BUF supplied without an IPC handle can serve a RoCE QID. If HBM queue creation times out or receives a mismatched admin completion, stop and reinitialize that controller before creating another queue on it.
+
+### Experimental MUSA RoCE HBM
+
+Run from the repository root. The target needs an S5000 GPU on a different PCIe root port from the SSD. Same-switch SSD-to-HBM writes have exhibited periodic corruption. The helper checks the runtime GPU BDF and the SSD against the topology gate; this does not certify the three-device data path.
+
+1. On the target, build and run the **non-storage probe** while the native NVMe driver is still bound:
+
+   ```sh
+   make target-hbm-musa TRANSPORT=verbs
+   tools/mflashkv_m4_two_node.sh probe-hbm "$SSD_BDF" "$HCA" "$GID_INDEX" "$TARGET_GPU"
+   ```
+
+   The probe exports one 8,552,448-byte allocation and registers three userspace DMA-BUF MRs on the NIC. It does not open the target, perform SSD DMA or exercise the kernel FastReg path. The target helper requires an active mlx5 port 1 and a RoCE v2 GID.
+
+2. Only during an approved maintenance window, use a dedicated offline test SSD. For read verification, obtain a private, non-uniform reference of exactly 257 consecutive 4 KiB pages from namespace 1 starting at `BLOCK` **before** takeover. Keep that range unchanged. Verify the BDF and serial, then use `tools/mflashkv_safe_nvme.sh unbind` as root. The helper below never unbinds automatically. Give it a **nonexistent** directory under a trusted parent:
+
+   ```sh
+   sudo tools/mflashkv_m4_two_node.sh target-hbm "$SSD_BDF" "$SSD_SERIAL" "$HCA" "$GID_INDEX" "$TARGET_DIR" "$TARGET_GPU" 256
+   ```
+
+   This loads `hbm=1` for one QID and starts `target_hbm_musa --verbs` (DMA-BUF only, no IPC). Keep the target shell open. `HBM READY` only confirms the owner binding. PREPARE creates the NVMe queues and maps the same buffer for the NIC. Copy the newly exported `target.bin` securely to a fresh private initiator directory. Never publish endpoint files or reference data.
+
+3. On the initiator use its own GPU, HCA and GID. Choose one operation per connection. For a single page replace `verify "$REFERENCE"` with `read`. Only `write "$INPUT_FILE"` overwrites a block; it requires a disposable block and exactly 4096 bytes of input.
+
+   ```sh
+   make -j4 musa DEPTH=256
+   tools/mflashkv_m4_two_node.sh init-hbm "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" 256 verify "$REFERENCE"
+   ```
+
+   Transfer `peer.bin` back within 300 seconds, publishing it by rename after the copy. Check `state=2`, `buffer=hbm` and `registered_mrs=5` on the target (SQ, CQ, data and two doorbells) before pressing Enter on the initiator. `verify` is read-only: Pipelined and Fused graphs replay counts `0, 1, 16, 257, 1`, with reversed destinations, byte comparisons and checks on untouched pages. At depth 256 this includes a multi-wave read. Single-launch timings are diagnostics, not benchmark results. Use `target` and `init` without the target GPU argument for a fresh DRAM control run.
+
+4. After the initiator exits, run `sudo target/target_ctl stop 0` in a second target shell. Wait for the owner to exit before `sudo rmmod mflashkv_target` and `sudo tools/mflashkv_safe_nvme.sh rebind "$SSD_BDF"`. If STOP fails, retain the owner and module and retry; do not force-unload. Check binding and serial after recovery. A setup error can leave the SSD unbound even when module cleanup succeeded.
 
 ## Ascend / URMA
 
