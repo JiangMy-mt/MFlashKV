@@ -24,6 +24,7 @@ struct LinkOptions {
     mflashkv_endpoint endpoint{};
     uint64_t first_block = 0, block_count = 0;
     uint32_t max_polls = 10000000; // RNIC completion polls per wave
+    mflashkv_buffer_kind target_buffer = MFLASHKV_BUFFER_DRAM;
 };
 
 struct BufferView {

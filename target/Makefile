@@ -7,6 +7,7 @@ KERNEL_ARCH ?= $(shell uname -m | sed -e s/x86_64/x86/ -e s/aarch64/arm64/)
 KDIR ?= /lib/modules/$(shell uname -r)/build
 ifeq ($(TRANSPORT),verbs)
 ccflags-y += -DMFLASHKV_TARGET_LOCAL -DMFLASHKV_TARGET_VERBS
+HBM_PROBE_FLAGS := -DMFLASHKV_TARGET_VERBS -libverbs
 ifneq ($(strip $(OFED)),)
 NOSTDINC_FLAGS += -I$(OFED)/include -I$(OFED)/include/uapi -include $(OFED)/include/linux/compat-2.6.h
 KBUILD_EXTRA_SYMBOLS := $(OFED)/Module.symvers
@@ -28,7 +29,7 @@ hbm-musa: all target_hbm_musa
 target_hbm: target_hbm.c ../include/mflashkv/local_uapi.h ../include/mflashkv/target_uapi.h
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -I../include -I$(CUDA)/include $< -L$(CUDA)/lib64/stubs -lcuda -o $@
 target_hbm_musa: target_hbm_musa.c ../include/mflashkv/local_uapi.h ../include/mflashkv/target_uapi.h
-	$(CC) -std=gnu11 -O2 -Wall -Wextra -I../include -I$(MUSA)/include $< -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa -o $@
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -I../include -I$(MUSA)/include $< -L$(MUSA)/lib -Wl,-rpath,$(MUSA)/lib -lmusart -lmusa $(HBM_PROBE_FLAGS) -o $@
 clean:
 	$(MAKE) -C $(KDIR) ARCH=$(KERNEL_ARCH) M=$(CURDIR) clean
 	rm -f target_ctl target_hbm target_hbm_musa

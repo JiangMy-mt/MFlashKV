@@ -36,12 +36,12 @@ template <class T> T number(const char* text) {
     return value;
 }
 
-struct Session {
+template <uint32_t Capacity = 1> struct Session {
     // Only the payload page needs NIC registration.
     struct Input {
-        IoRequest request;
+        IoRequest requests[Capacity];
         uint32_t count;
-        IoStatus result;
+        IoStatus results[Capacity];
         IoBatch batch;
     };
     Input input{};
@@ -53,19 +53,22 @@ struct Session {
     io::IoBuffer buffer;
     musaStream_t stream = nullptr;
 
-    void open(char** argv) {
+    void open(char** argv, bool hbm) {
         const std::string dir = argv[1];
         const auto block_id = number<uint64_t>(argv[5]);
         io::ContextOptions options;
         options.gpu = number<int>(argv[2]);
         options.hca = argv[3];
         options.gid_index = number<int>(argv[4]);
-        check(io::create_context(options, &context), "create_context");
-
         io::LinkOptions remote;
+        remote.target_buffer = hbm ? MFLASHKV_BUFFER_HBM : MFLASHKV_BUFFER_DRAM;
         std::ifstream target(dir + "/target.bin", std::ios::binary);
-        if (!target.read(reinterpret_cast<char*>(&remote.endpoint), sizeof(remote.endpoint)))
+        if (!target.read(reinterpret_cast<char*>(&remote.endpoint), sizeof(remote.endpoint)) ||
+            target.peek() != EOF || target.bad())
             throw std::runtime_error("Cannot read " + dir + "/target.bin");
+        if (remote.endpoint.buffer_kind != remote.target_buffer)
+            throw std::runtime_error("Unexpected target buffer type (check --hbm and target.bin)");
+        check(io::create_context(options, &context), "create_context");
         mflashkv_endpoint peer{};
         check(io::prepare_link(context, remote, &link, &peer), "prepare_link");
         save(dir + "/peer.bin", &peer, sizeof(peer));
@@ -76,14 +79,15 @@ struct Session {
 
         // Allocate an extra page so the registered payload buffer is always 4 KiB
         // aligned (required by MUSA DMA-BUF export when peer-memory is absent).
-        check(musaMalloc(&page_raw, kBlockBytes * 2));
+        constexpr size_t bytes = size_t(Capacity) * kBlockBytes;
+        check(musaMalloc(&page_raw, bytes + kBlockBytes));
         page = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(page_raw) + kBlockBytes - 1) &
                                           ~uintptr_t(kBlockBytes - 1));
-        check(io::register_buffer(context, page, kBlockBytes, &buffer), "register_buffer");
+        check(io::register_buffer(context, page, bytes, &buffer), "register_buffer");
         check(musaMalloc(&device, sizeof(Input)));
-        input.request = {block_id, buffer.view.address, buffer.view.lkey};
+        input.requests[0] = {block_id, buffer.view.address, buffer.view.lkey};
         input.count = 1;
-        input.batch = {link.device, {&device->request, &device->count, 1}, &device->result};
+        input.batch = {link.device, {device->requests, &device->count, Capacity}, device->results};
         check(musaStreamCreateWithFlags(&stream, musaStreamNonBlocking));
         check(musaMemcpyAsync(device, &input, sizeof(input), musaMemcpyHostToDevice, stream));
     }
@@ -91,11 +95,17 @@ struct Session {
     void run(Operation op) {
         check(io::submit_batches(&device->batch, 1, stream, op), "submit_batches");
         check(io::finish_batches(&device->batch, 1, stream), "finish_batches");
-        check(musaMemcpyAsync(&input.result, &device->result, sizeof(IoStatus), musaMemcpyDeviceToHost,
+        check(musaMemcpyAsync(input.results, device->results, sizeof(input.results), musaMemcpyDeviceToHost,
                               stream));
         check(musaStreamSynchronize(stream));
-        if (input.result.code != IoCode::Success)
-            throw std::runtime_error("I/O failed, IoCode=" + std::to_string(unsigned(input.result.code)));
+        check_results();
+    }
+
+    void check_results() {
+        for (uint32_t slot = 0; slot < input.count; ++slot)
+            if (input.results[slot].code != IoCode::Success)
+                throw std::runtime_error("I/O failed, slot=" + std::to_string(slot) +
+                                         " IoCode=" + std::to_string(unsigned(input.results[slot].code)));
         // The CQ acknowledgement can fail after a successful request.
         uint32_t fault;
         check(musaMemcpy(&fault, &link.device->state.fault, sizeof(fault), musaMemcpyDeviceToHost));

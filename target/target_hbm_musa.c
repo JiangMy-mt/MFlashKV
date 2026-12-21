@@ -18,6 +18,49 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "mflashkv/local_uapi.h"
+#ifdef MFLASHKV_TARGET_VERBS
+#include <infiniband/verbs.h>
+
+static bool probe_mrs(const char *hca, int dmabuf, uintptr_t base) {
+    struct ibv_device **devices = ibv_get_device_list(NULL);
+    struct ibv_context *nic = NULL;
+    struct ibv_pd *pd = NULL;
+    struct ibv_mr *regions[3] = {};
+    const size_t sizes[] = {MFLASHKV_SQ_BYTES, MFLASHKV_CQ_BYTES, MFLASHKV_DATA_BYTES};
+    bool ok = false;
+    if (!devices) { perror("ibv_get_device_list"); return false; }
+    for (unsigned int index = 0; devices[index]; ++index) {
+        if (!strcmp(ibv_get_device_name(devices[index]), hca)) {
+            nic = ibv_open_device(devices[index]);
+            break;
+        }
+    }
+    if (!nic) { fprintf(stderr, "Cannot open HCA %s\n", hca); goto out; }
+    pd = ibv_alloc_pd(nic);
+    if (!pd) { perror("ibv_alloc_pd"); goto out; }
+    size_t offset = 0;
+    for (unsigned int index = 0; index < 3; ++index) {
+        int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ;
+        if (index != 1) access |= IBV_ACCESS_REMOTE_WRITE;
+        regions[index] = ibv_reg_dmabuf_mr(pd, offset, sizes[index], base + offset, dmabuf, access);
+        if (!regions[index]) {
+            fprintf(stderr, "ibv_reg_dmabuf_mr hca=%s offset=%zu bytes=%zu: %s\n",
+                    hca, offset, sizes[index], strerror(errno));
+            goto out;
+        }
+        offset += sizes[index];
+    }
+    ok = true;
+out:
+    for (unsigned int index = 0; index < 3; ++index)
+        if (regions[index] && ibv_dereg_mr(regions[index])) ok = false;
+    if (pd && ibv_dealloc_pd(pd)) ok = false;
+    if (nic && ibv_close_device(nic)) ok = false;
+    ibv_free_device_list(devices);
+    if (ok) printf("HBM MR PROBE: hca=%s regions=3 (userspace DMA-BUF, no SSD I/O)\n", hca);
+    return ok;
+}
+#endif
 
 static volatile sig_atomic_t stopping;
 static void stop_signal(int sig) { (void)sig; stopping = 1; }
@@ -78,13 +121,24 @@ int main(int argc, char **argv) {
     struct sigaction act;
     struct mflashkv_request req;
 
+    bool verbs = argc > 1 && !strcmp(argv[1], "--verbs");
+    if (verbs) {
+        ++argv;
+        --argc;
+    }
     if (argc < 3) {
-        fprintf(stderr, "Usage: target_hbm_musa GPU INDEX [QID ...] | target_hbm_musa probe GPU\n");
+        fprintf(stderr, "Usage: target_hbm_musa [--verbs] GPU INDEX [QID ...] | target_hbm_musa probe GPU [HCA]\n");
         return 2;
     }
     probe = !strcmp(argv[1], "probe");
     gpu = parse_num(argv[probe ? 2 : 1], 65535);
-    if (gpu < 0 || (probe && argc != 3)) return 2;
+    if (gpu < 0 || (probe && (verbs || argc > 4))) return 2;
+#ifndef MFLASHKV_TARGET_VERBS
+    if (verbs || (probe && argc == 4)) {
+        fprintf(stderr, "Rebuild target-hbm-musa with TRANSPORT=verbs\n");
+        return 2;
+    }
+#endif
     if (!probe) {
         index = parse_num(argv[2], MFLASHKV_MAX_TARGETS - 1);
         if (index < 0) return 2;
@@ -106,6 +160,11 @@ int main(int argc, char **argv) {
 
     if (!mu_ok(muInit(0), "muInit") || !rt_ok(musaSetDevice(gpu), "musaSetDevice"))
         return 1;
+    if (probe || verbs) {
+        char bdf[32];
+        if (!rt_ok(musaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu), "musaDeviceGetPCIBusId")) return 1;
+        printf("HBM BDF: %s\n", bdf);
+    }
     MUdevice dev = 0;
     if (!mu_ok(muDeviceGet(&dev, gpu), "muDeviceGet") ||
         !mu_ok(muDeviceGetAttribute(&supported, MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev),
@@ -153,10 +212,20 @@ int main(int argc, char **argv) {
                 MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
         }
         if (!mu_ok(ex, "muMemGetHandleForAddressRange(DMA_BUF_FD)")) goto cleanup;
+#ifdef MFLASHKV_TARGET_VERBS
+        if (probe && argc == 4 && !probe_mrs(argv[3], export_fd, (uintptr_t)buffers[i])) goto cleanup;
+#endif
 
         if (!probe) {
             h.dma_buf_fd = export_fd;
-            if (!bind_hbm(fd, gpu, buffers[i], h)) goto cleanup;
+            if (verbs) {
+                if (ioctl(fd, MFLASHKV_SET_HBM, &h) != 0) {
+                    perror("MFLASHKV_SET_HBM");
+                    goto cleanup;
+                }
+            } else if (!bind_hbm(fd, gpu, buffers[i], h)) {
+                goto cleanup;
+            }
             bound = true;
         }
         close(export_fd);

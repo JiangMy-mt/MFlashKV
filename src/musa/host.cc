@@ -1,4 +1,5 @@
 #include "host_internal.hpp"
+#include "roce_endpoint.hpp"
 #include <infiniband/mlx5dv.h>
 #include <musa.h>
 #include <algorithm>
@@ -68,35 +69,17 @@ template <class T> void unlink(T*& first, T* item) {
         p = &(*p)->next;
     *p = item->next;
 }
-bool region(mflashkv_region r, size_t bytes) {
-    return r.addr && r.rkey && r.bytes >= bytes && r.addr <= UINT64_MAX - r.bytes;
-}
 int import(const LinkOptions& o, DeviceLink& d) {
     const auto& e = o.endpoint;
-    // Supported targets are DRAM at depth 256, 512, 1024 or 2048.
-    if (e.buffer_kind != MFLASHKV_BUFFER_DRAM || !valid_queue_depth(e.depth))
-        return -ENOTSUP;
-    const uint32_t depth = e.depth;
-    if (e.abi != MFLASHKV_ABI || !mflashkv_valid_path_mtu(e.path_mtu) || !e.qpn || !e.nsid || !e.qid ||
-        e.qid > MFLASHKV_QPS || e.buffer_slots != depth || !o.max_polls || e.lba_bytes < 512 ||
-        e.lba_bytes > 4096 || (e.lba_bytes & (e.lba_bytes - 1)) || !region(e.sq, depth * 64) ||
-        !region(e.cq, depth * 16) || !region(e.data, depth * kBlockBytes) || !region(e.sqdb, 4) ||
-        !region(e.cqdb, 4) || e.sqdb.bytes != 4 || e.cqdb.bytes != 4)
-        return -EINVAL;
-    uint8_t gid = 0; // the responder's GID is never all zero
-    for (uint8_t b : e.gid)
-        gid |= b;
-    if (!gid)
+    if (int rc = validate_roce_endpoint(e, o.target_buffer))
+        return rc;
+    if (!o.max_polls)
         return -EINVAL;
     d.lbas = kBlockBytes / e.lba_bytes;
     uint64_t blocks = e.ns_blocks / d.lbas;
     if (o.first_block >= blocks || o.block_count > blocks - o.first_block)
         return -EINVAL;
-    for (unsigned i = 0; i < depth; ++i) {
-        if (!e.data_dma[i] || (e.data_dma[i] & 4095))
-            return -EINVAL;
-    }
-    d.depth = depth;
+    d.depth = e.depth;
     d.ssd_id = o.ssd_id;
     d.first = o.first_block;
     d.blocks = o.block_count ? o.block_count : blocks - o.first_block;

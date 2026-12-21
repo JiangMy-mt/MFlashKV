@@ -29,6 +29,8 @@ test-protocol:
 	mkdir -p build/host
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude tests/host/test_protocol.cpp -o build/host/test_protocol
 	./build/host/test_protocol
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Iinclude -Isrc/musa tests/host/test_roce_endpoint.cpp -o build/host/test_roce_endpoint
+	./build/host/test_roce_endpoint
 
 lru-cuda:
 	$(MAKE) -C lru/cuda $(if $(BUILD),BUILD="$(abspath $(BUILD))")

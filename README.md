@@ -52,6 +52,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel. For verbs, use OFED headers (default) or pass `OFED=` to use the kernel's RDMA headers. URMA requires UBCORE. | `make target TRANSPORT=verbs` / `make target TRANSPORT=urma` / `make target TRANSPORT=local` |
 | CUDA HBM target | Verbs or local target requirements plus the CUDA Toolkit | `make target-hbm` |
+| MUSA HBM target (experimental RoCE) | Verbs target, MUSA Toolkit, libibverbs with DMA-BUF, SSD and NIC peer DMA to the target GPU | `make target-hbm-musa TRANSPORT=verbs` |
 
 ## CUDA PureLRU
 
@@ -150,7 +151,7 @@ The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use
 
 ### MUSA
 
-The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples use an MTT S5000 (`mp_31`) and mlx5 RoCEv2 with the same DRAM-backed verbs target as CUDA.
+The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples use an MTT S5000 (`mp_31`) and mlx5 RoCEv2. The default verbs target uses DRAM. For experimental GPU-backed target queues and slots, use the [MUSA HBM procedure](target/README.md#experimental-musa-roce-hbm) and append `--hbm` to the initiator command. A mismatch is rejected, not silently converted to DRAM.
 
 1. Build the library and examples. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`.
 

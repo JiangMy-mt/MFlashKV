@@ -3,14 +3,15 @@
 using namespace mflashkv;
 
 int main(int argc, char** argv) {
-    if (argc != 6) {
-        std::fprintf(stderr, "Usage: read RUN_DIRECTORY GPU HCA GID_INDEX BLOCK_ID\n");
+    const bool hbm = argc == 7 && !std::strcmp(argv[6], "--hbm");
+    if (argc != 6 && !hbm) {
+        std::fprintf(stderr, "Usage: read RUN_DIRECTORY GPU HCA GID_INDEX BLOCK_ID [--hbm]\n");
         return 2;
     }
     example::Session session;
     int exit_code = 0;
     try {
-        session.open(argv);
+        session.open(argv, hbm);
         session.run(Operation::Read);
 
         uint8_t block[kBlockBytes];

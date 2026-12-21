@@ -104,6 +104,8 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 
 `mflashkv::musa` follows the CUDA RoCE setup and cleanup sequence on `musaStream_t`. The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key.
 
+`LinkOptions::target_buffer` selects the **SSD host's** memory type. It defaults to `MFLASHKV_BUFFER_DRAM`. Set `MFLASHKV_BUFFER_HBM` explicitly for an [experimental HBM endpoint](target/README.md#experimental-musa-roce-hbm). Rebuild users of `LinkOptions` with the library. `prepare_link` rejects a different or unknown type with `-ENOTSUP`. HBM uses fixed ABI-sized SQ/CQ/data MRs even at smaller queue depths. The RNIC addresses and rkeys identify these MRs; `data_dma` contains separate SSD-visible addresses. Neither is a local GPU pointer.
+
 `LinkOptions::max_polls` bounds NIC completion polls per wave. `query_link_state` reports the host lifecycle. After stream synchronization, check `link.device->state.fault` separately: a later transport fault can stop the link without invalidating confirmed reads. Stop submissions and retire graphs before `close_context`; free payload memory only after cleanup succeeds.
 
 ## Ascend

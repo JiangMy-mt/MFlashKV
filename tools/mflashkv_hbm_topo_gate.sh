@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # MFlashKV HBM (hbm=1) Topology Gate (default-deny for unverified combinations)
-# Checks GPU & NVMe PCIe Switch/Root Port ancestry and blocks:
-#   1) Same-Switch GPU <-> NVMe (reproduced 256B periodic zero-overwrite on S5000 + PEX890xx)
-#   2) Unverified GPU/SSD PCI ID combinations unless explicitly overridden
+# Checks GPU & NVMe PCIe Switch/Root Port ancestry AND physical Switch Device Serial Number:
+#   1) Blocks unverified GPU/SSD PCI ID combinations unless explicitly allowlisted
+#   2) Blocks Same-Physical-Switch GPU <-> NVMe (covers BOTH Same-VS offset 108 AND
+#      Cross-VS internal bridge offset 172 on PEX890xx, see Jira SW-98700)
+#      UNLESS ACSCtl=0x001c (ReqRedir|CmpltRedir|UpstreamFwd) is active on BOTH the
+#      NVMe downstream port and its Root Port (forces safe CPU RC bypass).
 # Usage: mflashkv_hbm_topo_gate.sh <GPU_BDF> <NVME_BDF>
 set -euo pipefail
 
@@ -26,23 +29,52 @@ nvme_rp="$(printf '%s\n' "$nvme_path" | awk -F/ '{print $5}')"
 gpu_parent="$(basename "$(dirname "$gpu_path")")"
 nvme_parent="$(basename "$(dirname "$nvme_path")")"
 
-echo "[HBM_TOPO] GPU=$GPU_BDF ($gpu_id, rp=$gpu_rp, parent=$gpu_parent)"
-echo "[HBM_TOPO] NVME=$NVME_BDF ($nvme_id, rp=$nvme_rp, parent=$nvme_parent)"
+get_dsn() {
+  local bdf="$1"
+  lspci -s "$bdf" -vvv 2>/dev/null | awk '/Device Serial Number/{print $NF; exit}' || true
+}
+
+has_acs_redirect() {
+  local bdf="$1"
+  local line
+  line="$(lspci -s "$bdf" -vvv 2>/dev/null | awk '/ACSCtl:/{print; exit}' || true)"
+  [[ "$line" == *"ReqRedir+"* && "$line" == *"CmpltRedir+"* && "$line" == *"UpstreamFwd+"* ]]
+}
+
+gpu_sw_dsn="$(get_dsn "$gpu_parent")"
+nvme_sw_dsn="$(get_dsn "$nvme_parent")"
+
+echo "[HBM_TOPO] GPU=$GPU_BDF ($gpu_id, rp=$gpu_rp, parent=$gpu_parent, sw_dsn=${gpu_sw_dsn:-none})"
+echo "[HBM_TOPO] NVME=$NVME_BDF ($nvme_id, rp=$nvme_rp, parent=$nvme_parent, sw_dsn=${nvme_sw_dsn:-none})"
 
 # 1. Verified hardware combination allowlist (default-deny unknown combinations)
 case "${gpu_id}|${nvme_id}" in
   "0x1ed5:0x0400|0x144d:0xa80a")
-    ;; # MTT S5000 (PH1) + Samsung PM9A3 (cross-switch verified)
+    ;; # MTT S5000 (PH1) + Samsung PM9A3
   *)
     echo "[HBM_TOPO BLOCKED] Unverified GPU/NVMe combination (${gpu_id} <-> ${nvme_id}); default-deny for hbm=1." >&2
     exit 1
     ;;
 esac
 
-# 2. Block same Root Port / same PCIe Switch
+# 2. Detect same logical switch OR same physical multi-VS switch (shared Device Serial Number)
+same_phys_switch=0
+same_reason=""
 if [ "$gpu_rp" = "$nvme_rp" ] || [ "$gpu_parent" = "$nvme_parent" ]; then
-  echo "[HBM_TOPO BLOCKED] Same Root Port/Switch ($gpu_rp) detected - hbm=1 disabled for same-switch topology!" >&2
+  same_phys_switch=1
+  same_reason="same Root Port/VS ($gpu_rp)"
+elif [ -n "$gpu_sw_dsn" ] && [ "$gpu_sw_dsn" = "$nvme_sw_dsn" ]; then
+  same_phys_switch=1
+  same_reason="same physical Switch DSN ($gpu_sw_dsn, Cross-VS $nvme_rp <-> $gpu_rp)"
+fi
+
+if [ "$same_phys_switch" -eq 1 ]; then
+  if has_acs_redirect "$nvme_parent" && has_acs_redirect "$nvme_rp"; then
+    echo "[HBM_TOPO OK] ${same_reason}, but ACSCtl=0x001c bypass active on NVMe DSP ($nvme_parent) & RP ($nvme_rp) - hbm=1 permitted."
+    exit 0
+  fi
+  echo "[HBM_TOPO BLOCKED] ${same_reason} detected without ACSCtl=0x001c on NVMe DSP ($nvme_parent) & RP ($nvme_rp) - hbm=1 disabled (see SW-98700)!" >&2
   exit 1
 fi
 
-echo "[HBM_TOPO OK] Verified cross-switch GPU/NVMe combination ($gpu_rp != $nvme_rp) - hbm=1 permitted."
+echo "[HBM_TOPO OK] Verified cross-physical-switch GPU/NVMe combination ($gpu_rp != $nvme_rp, DSN ${gpu_sw_dsn:-none} != ${nvme_sw_dsn:-none}) - hbm=1 permitted."
