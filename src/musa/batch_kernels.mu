@@ -1,11 +1,16 @@
+#include "local.muh"
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
 #include "batch.muh"
+static_assert(mflashkv::musa::kLanes == mflashkv::musa::detail::kCtaThreads,
+              "RoCE and local CTA thread counts must match");
+#endif
 #include <cerrno>
 
 namespace mflashkv::musa {
 using namespace detail;
 namespace {
-__global__ void issue(const IoBatch* batches, Operation op) {
-    auto b = batches[blockIdx.x];
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+__device__ void issue_roce(const IoBatch& b, Operation op) {
     auto& d = *static_cast<DeviceLink*>(b.link);
     if (leader()) {
         const unsigned total = *b.requests.count;
@@ -29,8 +34,8 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         }
     }
 }
-__global__ void finish(const IoBatch* batches, ReadPolicy policy) {
-    auto b = batches[blockIdx.x];
+
+__device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
     auto& d = *static_cast<DeviceLink*>(b.link);
     if (leader()) {
         d.policy = policy;
@@ -85,27 +90,67 @@ __global__ void finish(const IoBatch* batches, ReadPolicy policy) {
         __syncthreads();
     }
 }
+#endif
+
+__global__ void issue(const IoBatch* batches, Operation op) {
+    const auto b = batches[blockIdx.x];
+    auto* d = static_cast<DeviceLink*>(b.link);
+    if (!d)
+        return;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+    if (d->transport == LinkTransport::RoCE) {
+        issue_roce(b, op);
+        return;
+    }
+#endif
+    local::issue_local(b, op);
+}
+
+template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
+    const auto b = batches[blockIdx.x];
+    auto* d = static_cast<DeviceLink*>(b.link);
+    if (!d)
+        return;
+#ifndef MFLASHKV_MUSA_LOCAL_ONLY
+    if (d->transport == LinkTransport::RoCE) {
+        finish_roce(b, Pipelined ? ReadPolicy::Pipelined : ReadPolicy::Fused);
+        return;
+    }
+#endif
+    local::finish_local<Pipelined>(b);
+}
+
 // The kernels read the batch array themselves, so it must live in device memory.
 __host__ bool on_device(const void* p) {
     musaPointerAttributes a{};
     return musaPointerGetAttributes(&a, p) == musaSuccess && a.type == musaMemoryTypeDevice;
 }
 } // namespace
+
 int submit_batches(const IoBatch* b, uint32_t n, musaStream_t s, Operation op) {
     if (!n)
         return 0;
     if (!on_device(b) || (op != Operation::Read && op != Operation::Write))
         return -EINVAL;
-    issue<<<n, kLanes, 0, s>>>(b, op);
+    issue<<<n, kCtaThreads, 0, s>>>(b, op);
     return musaGetLastError() == musaSuccess ? 0 : -EIO;
 }
+
 int finish_batches(const IoBatch* b, uint32_t n, musaStream_t s, ReadPolicy policy) {
     if (!n)
         return 0;
-    if (!on_device(b) || (policy != ReadPolicy::Fused && policy != ReadPolicy::Pipelined))
+    if (!on_device(b))
         return -EINVAL;
-    // The policy is a kernel argument, so capture keeps the value read at enqueue.
-    finish<<<n, kLanes, 0, s>>>(b, policy);
+    switch (policy) {
+    case ReadPolicy::Fused:
+        finish<false><<<n, kCtaThreads, 0, s>>>(b);
+        break;
+    case ReadPolicy::Pipelined:
+        finish<true><<<n, kCtaThreads, 0, s>>>(b);
+        break;
+    default:
+        return -EINVAL;
+    }
     return musaGetLastError() == musaSuccess ? 0 : -EIO;
 }
 } // namespace mflashkv::musa

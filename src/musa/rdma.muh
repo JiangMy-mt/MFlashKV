@@ -4,7 +4,7 @@
 
 namespace mflashkv::musa {
 namespace {
-inline constexpr unsigned kLanes = 32;
+inline constexpr unsigned kLanes = 256;
 inline constexpr unsigned kFusedWindow = 64;
 struct Shared {
     uint32_t word;  // leader to lanes
