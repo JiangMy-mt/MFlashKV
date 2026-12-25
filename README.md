@@ -215,7 +215,7 @@ sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queu
 sudo build/musa-local/mp_31/d256/read --local "$GPU" 0 1 "$BLOCK" output.bin
 ```
 
-For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM staging, verify the GPU/SSD PCIe topology with `tools/mflashkv_hbm_topo_gate.sh "$GPU_BDF" "$SSD_BDF"`, build with `make target-hbm-musa TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm_musa "$GPU" 0 1` and wait for `HBM READY`. Close local links with `musa::close_link` before stopping the target.
+For writes, use `write --local "$GPU" 0 1 "$BLOCK" input.bin` on a fresh QID. Slots default to DRAM. For GPU HBM staging, ensure the GPU and SSD are on different PCIe root ports or switches (or enable `ACSCtl=0x001c` on the NVMe switch path), build with `make target-hbm-musa TRANSPORT=local`, load with `hbm=1`, then run `target/target_hbm_musa "$GPU" 0 1` and wait for `HBM READY`. Close local links with `musa::close_link` before stopping the target.
 
 ### Ascend
 

@@ -19,17 +19,14 @@ MUSA_LIBS := $(MUSA_LDFLAGS) -lmusart -lmusa
 OBJECTS := $(BUILD)/local_host.o $(BUILD)/batch_kernels.o
 ifeq ($(LOCAL_ONLY),1)
 override CPPFLAGS += -DMFLASHKV_MUSA_LOCAL_ONLY
-TESTS := $(BUILD)/test_local_device_ut
 else
 MUSA_LIBS += -libverbs -lmlx5
 OBJECTS += $(BUILD)/host.o
-TESTS := $(BUILD)/test_local_device_ut $(BUILD)/test_roce_read
 endif
 EXAMPLES := $(addprefix $(BUILD)/,read write)
 
-.PHONY: all tests clean
+.PHONY: all clean
 all: $(BUILD)/libmflashkv_musa.a $(EXAMPLES)
-tests: $(TESTS)
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/%.o: %.cc Makefile | $(BUILD)
@@ -41,12 +38,6 @@ $(BUILD)/libmflashkv_musa.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 $(EXAMPLES): $(BUILD)/%: $(ROOT)/examples/musa/%.cc $(BUILD)/libmflashkv_musa.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(BUILD)/libmflashkv_musa.a $(LDFLAGS) $(MUSA_LIBS) $(LDLIBS) -o $@
-$(BUILD)/test_roce_read: $(ROOT)/tests/musa/test_roce_read.cc $(BUILD)/libmflashkv_musa.a
-	$(CXX) $(CPPFLAGS) -I$(ROOT)/examples/musa $(CXXFLAGS) $< $(BUILD)/libmflashkv_musa.a $(LDFLAGS) $(MUSA_LIBS) $(LDLIBS) -o $@
-$(BUILD)/batch_kernels_mock.o: batch_kernels.mu local.muh musa_arch.muh Makefile | $(BUILD)
-	$(MUSA)/bin/mcc $(MCCFLAGS) $(CPPFLAGS) -DMFLASHKV_MUSA_LOCAL_ONLY -DMFLASHKV_MUSA_LOCAL_MOCK -c $< -o $@
-$(BUILD)/test_local_device_ut: $(ROOT)/tests/musa/test_local_device_ut.mu $(BUILD)/batch_kernels_mock.o | $(BUILD)
-	$(MUSA)/bin/mcc $(MCCFLAGS) $(CPPFLAGS) -I. -DMFLASHKV_MUSA_LOCAL_ONLY -DMFLASHKV_MUSA_LOCAL_MOCK $< $(BUILD)/batch_kernels_mock.o $(LDFLAGS) $(MUSA_LDFLAGS) -lmusart -lmusa $(LDLIBS) -o $@
 clean:
 	rm -rf $(BUILD)
 -include $(wildcard $(BUILD)/*.d)

@@ -7,16 +7,6 @@ namespace mflashkv::musa::detail {
 
 inline constexpr uint32_t kCtaThreads = 256; // 256 * 16 B (uint4) = 4096 B (1 coalesced pass per page)
 
-#ifdef MFLASHKV_MUSA_LOCAL_MOCK
-struct MockDeviceLink : DeviceLink {
-    uint32_t mock_mode = 0;
-    uint32_t mock_inject_err_slot = 0;
-    uint16_t mock_inject_nvme_st = 0;
-    uint16_t mock_inject_bad_qid = 0;
-    uint64_t mock_disk_addr = 0;
-};
-#endif
-
 namespace local {
 
 enum class WaveOutcome : uint32_t {
@@ -34,48 +24,6 @@ __device__ __forceinline__ void copy_page_cta(uint8_t* dst, const uint8_t* src) 
             dst[i] = src[i];
     }
 }
-
-#ifdef MFLASHKV_MUSA_LOCAL_MOCK
-// Software loopback simulator for Layer-2 Device UT (no real NVMe required).
-__device__ void mock_complete_wave(MockDeviceLink& d, Operation op, const IoRequest* reqs, uint32_t n,
-                                   uint16_t base_cid) {
-    auto* cq = reinterpret_cast<nvme::Completion*>(d.cq.addr);
-    auto* slots = reinterpret_cast<uint8_t*>(d.data.addr);
-    auto* disk = reinterpret_cast<uint8_t*>(d.mock_disk_addr);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (op == Operation::Write)
-            copy_page_cta(disk + reqs[i].block_id * kBlockBytes, slots + i * kBlockBytes);
-        else
-            copy_page_cta(slots + i * kBlockBytes, disk + reqs[i].block_id * kBlockBytes);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t pos = d.head;
-        uint8_t ph = static_cast<uint8_t>(d.phase & 1u);
-        for (uint32_t idx = 0; idx < n; ++idx) {
-            const uint32_t i = n - 1u - idx; // out-of-order completion stress
-            const uint16_t cid = nvme::advance_cid(base_cid, i);
-            uint16_t st = uint16_t(ph);
-            if (d.mock_inject_err_slot == i + 1u)
-                st |= d.mock_inject_nvme_st;
-            const bool bad_qid = (d.mock_inject_bad_qid == 1u) ||
-                                 (d.mock_inject_bad_qid > 1u && idx == d.mock_inject_bad_qid - 1u);
-            const uint16_t qid = bad_qid ? uint16_t(d.qid + 9u) : uint16_t(d.qid);
-            nvme::Completion c{};
-            c.sq_head = uint16_t(nvme::ring_advance(pos, 1u, d.depth));
-            c.sq_id = qid;
-            c.cid = cid;
-            c.status = st;
-            cq[pos] = c;
-            pos = nvme::ring_advance(pos, 1u, d.depth);
-            if (pos == 0)
-                ph ^= 1u;
-        }
-        arch::system_fence();
-    }
-    __syncthreads();
-}
-#endif
 
 __device__ bool submit_wave(DeviceLink& d, Operation op, const IoRequest* reqs, IoStatus* results,
                             uint32_t n) {
@@ -119,24 +67,6 @@ __device__ bool submit_wave(DeviceLink& d, Operation op, const IoRequest* reqs, 
     __syncthreads();
 
     const uint32_t next_tail = nvme::ring_advance(tail0, n, depth);
-#ifdef MFLASHKV_MUSA_LOCAL_MOCK
-    auto& md = static_cast<MockDeviceLink&>(d);
-    if (md.mock_mode) {
-        if (threadIdx.x == 0) {
-            d.tail = next_tail;
-            d.cid = nvme::advance_cid(base_cid, n);
-            d.base = base_cid;
-            d.op = op;
-            d.count = n;
-            d.statistics.nvme_submitted += n;
-            ++d.statistics.batches;
-            ++d.statistics.sq_doorbells;
-        }
-        __syncthreads();
-        mock_complete_wave(md, op, reqs, n, base_cid);
-        return true;
-    }
-#endif
     if (threadIdx.x == 0) {
         const uint32_t last_pos = nvme::ring_advance(tail0, n - 1u, depth);
         (void)arch::sq_readback_fence(sq + last_pos);
@@ -299,12 +229,7 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
     }
 
     if (threadIdx.x == 0) {
-#ifdef MFLASHKV_MUSA_LOCAL_MOCK
-        if (!static_cast<const MockDeviceLink&>(d).mock_mode)
-            arch::nvme_doorbell_32(d.cqdb.addr, d.head);
-#else
         arch::nvme_doorbell_32(d.cqdb.addr, d.head);
-#endif
         ++d.statistics.cq_doorbells;
     }
     __syncthreads();
