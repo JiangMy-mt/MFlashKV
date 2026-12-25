@@ -12,7 +12,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | `vendor_ids` | Optional filter for all selected controllers. Omit it to allow any NVMe vendor, or supply up to 16 comma-separated PCI vendor IDs at module load. For example, `vendor_ids=0x144d,0x1cc4` allows only those two vendors. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Each NVMe QID serves one initiator. The default verbs build supports local CUDA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
+Each NVMe QID serves one initiator. The default verbs build supports local CUDA or MUSA access and RoCE from CUDA, HIP or MUSA. `TRANSPORT=local` omits the verbs dependency. All builds use `target_ctl stop INDEX` after the initiators exit. Endpoint files contain access keys and must stay private.
 
 All transports allocate DRAM data slots in physically contiguous chunks of up to 1 MiB, preferring the SSD's NUMA node. Each chunk has one SSD DMA mapping and holds up to 256 consecutive 4 KiB slots. Queue memory is sized separately for each QID. Setup returns `ENOMEM` if a contiguous allocation fails and `EOPNOTSUPP` if the SSD mapping requires host synchronization.
 
@@ -88,7 +88,7 @@ Run from the repository root. The target needs an S5000 GPU on a different PCIe 
 3. On the initiator use its own GPU, HCA and GID. Choose one operation per connection. For a single page replace `verify "$REFERENCE"` with `read`. Only `write "$INPUT_FILE"` overwrites a block; it requires a disposable block and exactly 4096 bytes of input.
 
    ```sh
-   make -j4 musa DEPTH=256
+   make -j4 musa musa-tests DEPTH=256
    tools/mflashkv_m4_two_node.sh init-hbm "$RUN_DIRECTORY" "$GPU" "$HCA" "$GID_INDEX" "$BLOCK" 256 verify "$REFERENCE"
    ```
 

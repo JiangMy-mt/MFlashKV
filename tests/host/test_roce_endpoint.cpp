@@ -42,6 +42,7 @@ int main() {
                 assert(validate_roce_endpoint(bad, kind) == error);
             };
             rejected([](auto& bad) { bad.buffer_kind = 2; }, -ENOTSUP);
+            rejected([](auto& bad) { bad.buffer_kind = MFLASHKV_BUFFER_SHARED; }, -ENOTSUP);
             rejected([](auto& bad) { bad.depth = 255; }, -ENOTSUP);
             rejected([](auto& bad) { --bad.buffer_slots; });
             rejected([](auto& bad) { bad.gid[15] = 0; });

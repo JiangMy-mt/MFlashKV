@@ -98,8 +98,9 @@ elif [[ $ROLE == target || $ROLE == target-hbm ]]; then
   SIZE=$(stat -c %s -- "$DIR/target.bin")
   DEADLINE=$((SECONDS + 300))
   until [[ -f $DIR/peer.bin && ! -L $DIR/peer.bin && $(stat -c %s -- "$DIR/peer.bin") == "$SIZE" ]]; do
+    (( SECONDS < DEADLINE )) || fail 'Timed out waiting for peer.bin'
     if [[ $ROLE == target-hbm ]]; then
-      kill -0 "$OWNER_PID" 2>/dev/null && (( SECONDS < DEADLINE )) || fail 'Lost HBM owner or peer timeout'
+      kill -0 "$OWNER_PID" 2>/dev/null || fail 'Lost HBM owner while waiting for peer.bin'
     fi
     sleep 0.2
   done

@@ -1,4 +1,10 @@
 #pragma once
+// Standalone host reference state-machine model for Layer-1 protocol UTs.
+// This header is not compiled into device kernels (src/musa/local.muh); it exercises
+// NVMe wave/CID/phase/error invariants on CPU with a fake transport. Note that
+// Transport::post_wave() failure models transport-level submission rejection (such as
+// a full RoCE send ring, which faults the link), whereas request validation failure
+// (validate_requests) leaves entries NotCompleted without faulting the link.
 #include "mflashkv/batch.hpp"
 #include "mflashkv/nvme.hpp"
 #include <cstdint>

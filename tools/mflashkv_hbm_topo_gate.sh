@@ -48,13 +48,17 @@ nvme_sw_dsn="$(get_dsn "$nvme_parent")"
 echo "[HBM_TOPO] GPU=$GPU_BDF ($gpu_id, rp=$gpu_rp, parent=$gpu_parent, sw_dsn=${gpu_sw_dsn:-none})"
 echo "[HBM_TOPO] NVME=$NVME_BDF ($nvme_id, rp=$nvme_rp, parent=$nvme_parent, sw_dsn=${nvme_sw_dsn:-none})"
 
-# 1. Verified hardware combination allowlist (default-deny unknown combinations)
+# 1. Verified hardware combination allowlist (default-deny unknown combinations unless explicitly overridden)
 case "${gpu_id}|${nvme_id}" in
   "0x1ed5:0x0400|0x144d:0xa80a")
     ;; # MTT S5000 (PH1) + Samsung PM9A3
   *)
-    echo "[HBM_TOPO BLOCKED] Unverified GPU/NVMe combination (${gpu_id} <-> ${nvme_id}); default-deny for hbm=1." >&2
-    exit 1
+    if [ "${MFLASHKV_HBM_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+      echo "[HBM_TOPO WARN] Unverified GPU/NVMe combination (${gpu_id} <-> ${nvme_id}) permitted via MFLASHKV_HBM_ALLOW_UNVERIFIED=1; continuing topology check." >&2
+    else
+      echo "[HBM_TOPO BLOCKED] Unverified GPU/NVMe combination (${gpu_id} <-> ${nvme_id}); default-deny for hbm=1 (set MFLASHKV_HBM_ALLOW_UNVERIFIED=1 to override)." >&2
+      exit 1
+    fi
     ;;
 esac
 

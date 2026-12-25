@@ -84,7 +84,7 @@ if [ "$DRV" = "nvme" ]; then
     fi
 
     # 3. Swap check
-    if [ -r /proc/swaps ] && grep -q "^$blk " /proc/swaps; then
+    if [ -r /proc/swaps ] && grep -q "^${blk}[[:space:]]" /proc/swaps; then
       fail "$blk is active swap!"
     fi
 
