@@ -12,25 +12,32 @@ namespace {
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
 __device__ void issue_roce(const IoBatch& b, Operation op) {
     auto& d = *static_cast<DeviceLink*>(b.link);
+    uint32_t go_val = 0;
     if (leader()) {
         const unsigned total = *b.requests.count;
         d.count = 0;
         for (unsigned i = 0; i < total && i < b.requests.capacity; ++i)
             b.results[i] = {d.state.fault ? IoCode::TransportError : IoCode::NotCompleted};
         d.op = op;
-        sh.word = total && total <= b.requests.capacity && !d.state.fault;
+        go_val = total && total <= b.requests.capacity && !d.state.fault;
+        __threadfence_block();
     }
-    __syncthreads();
+    const bool go = broadcast(go_val) != 0;
     bool posted = true;
-    if (sh.word)
+    if (go)
         posted = issue_wave(d, b.requests.items, b.results, *b.requests.count);
     // A false return after count is recorded means a WQE was refused. An
     // out-of-range wave returns earlier and leaves count at zero.
-    if (!posted && d.count) {
-        fail(d);
-        if (leader()) {
-            fail_pending(b.results, d.count);
-            d.count = 0;
+    if (!posted) {
+        const bool had_count = broadcast(d.count != 0) != 0;
+        if (had_count) {
+            fail(d);
+            if (leader()) {
+                fail_pending(b.results, d.count);
+                d.count = 0;
+                __threadfence_block();
+            }
+            __syncthreads();
         }
     }
 }
@@ -39,13 +46,13 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
     auto& d = *static_cast<DeviceLink*>(b.link);
     if (leader()) {
         d.policy = policy;
-        sh.word = d.count;
+        __threadfence_block();
     }
-    __syncthreads();
+    uint32_t active = broadcast(d.count);
     unsigned first = 0;
     PendingReads pending{d.local->pending_slots};
-    while (sh.word) {
-        const unsigned count = d.count; // stable until the leader clears it below
+    while (active) {
+        const unsigned count = active; // stable across all warps until next wave
         const bool final = first + count >= *b.requests.count;
         bool nvme_error = false, error = false;
         if (!finish_wave(d, b.requests.items + first, b.results + first, pending, nvme_error, final)) {
@@ -57,17 +64,20 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
             error = true;
         }
         first += count;
+        uint32_t more_val = 0;
         if (leader()) {
             d.count = 0;
-            sh.word = !error && !nvme_error && first < *b.requests.count;
+            more_val = !error && !nvme_error && first < *b.requests.count;
+            __threadfence_block();
         }
-        __syncthreads();
-        if (!sh.word)
+        const bool more = broadcast(more_val) != 0;
+        if (!more)
             break; // an NVMe error ends the batch after draining its wave
         const bool posted =
             issue_wave(d, b.requests.items + first, b.results + first, *b.requests.count - first);
         if (!posted) {
-            if (d.count) {
+            const bool had_count = broadcast(d.count != 0) != 0;
+            if (had_count) {
                 fail(d);
                 if (leader())
                     fail_pending(b.results + first, d.count);
@@ -80,14 +90,14 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
                 if (leader() && ok)
                     pending.settle(IoCode::Success);
             }
+            __syncthreads();
             if (leader()) {
                 pending.settle(IoCode::TransportError);
                 d.count = 0;
+                __threadfence_block();
             }
         }
-        if (leader())
-            sh.word = d.count;
-        __syncthreads();
+        active = broadcast(d.count);
     }
 }
 #endif

@@ -17,6 +17,15 @@ __shared__ Shared sh;
 __device__ bool leader() {
     return threadIdx.x == 0;
 }
+// Two-barrier CTA broadcast: leading barrier prevents WAR races on sh.word across warps,
+// trailing barrier publishes the new value to all lanes.
+__device__ uint32_t broadcast(uint32_t value) {
+    __syncthreads();
+    if (leader())
+        sh.word = value;
+    __syncthreads();
+    return sh.word;
+}
 __device__ uint32_t be(uint32_t v) {
     return __builtin_bswap32(v);
 }
@@ -53,6 +62,7 @@ __device__ void put(DeviceLink& d, uint32_t pi, bool write, uint64_t remote, uin
 __device__ bool enqueue(DeviceLink& d, bool write, uint64_t remote, uint32_t rkey, uint8_t flags, uint32_t n,
                         uint32_t bytes, const IoRequest* req) {
     const uint32_t blocks = (2 + n + 3) / 4;
+    __syncthreads();
     if (leader()) {
         auto& q = d.nic;
         const uint32_t used = q.producer & (q.sq_size - 1);
@@ -77,9 +87,11 @@ __device__ bool enqueue(DeviceLink& d, bool write, uint64_t remote, uint32_t rke
         sh.word = ok;
     }
     __syncthreads();
-    if (!sh.word) {
+    const bool ok = sh.word != 0;
+    if (!ok) {
         if (leader())
             printf("mflashkv: NIC send ring full pending=%u need=%u size=%u\n", d.nic.pending, blocks, d.nic.sq_size);
+        __syncthreads();
         return false;
     }
     put(d, sh.start, write, remote, rkey, flags, n, bytes, req);
@@ -119,6 +131,7 @@ __device__ void ring(DeviceLink& d, bool signal) {
 // All lanes. Only the last WQE of a chain signals success. An earlier error
 // CQE must never retire the rest of the window.
 __device__ bool wait(DeviceLink& d) {
+    __syncthreads();
     if (leader()) {
         auto& q = d.nic;
         auto* c = q.cq + 64 * (q.consumer & (q.cq_size - 1));
@@ -146,7 +159,9 @@ __device__ bool wait(DeviceLink& d) {
         sh.word = ok;
     }
     __syncthreads();
-    return sh.word;
+    const bool ok = sh.word != 0;
+    __syncthreads();
+    return ok;
 }
 __device__ bool flush(DeviceLink& d) {
     if (leader())

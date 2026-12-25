@@ -79,6 +79,7 @@ __device__ bool submit_wave(DeviceLink& d, Operation op, const IoRequest* reqs, 
         d.statistics.nvme_submitted += n;
         ++d.statistics.batches;
         ++d.statistics.sq_doorbells;
+        __threadfence_block();
     }
     __syncthreads();
     return true;
@@ -115,7 +116,7 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
     const uint32_t max_polls = d.max_polls;
     uint32_t polls = max_polls;
 
-    while (s_completed < n && !s_fault) {
+    for (;;) {
         if (threadIdx.x == 0) {
             uint32_t batch_ready = 0;
             uint32_t head = d.head;
@@ -171,27 +172,35 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
             d.head = head;
             d.phase = phase;
             s_ready_cnt = batch_ready;
+            __threadfence_block();
         }
         __syncthreads();
 
+        const uint32_t ready_cnt = s_ready_cnt;
+        const uint32_t completed_now = s_completed;
+        const uint32_t faulted = s_fault;
+
         if constexpr (Pipelined) {
-            if (op == Operation::Read && s_ready_cnt > 0) {
+            if (op == Operation::Read && ready_cnt > 0) {
                 arch::system_fence();
-                for (uint32_t k = 0; k < s_ready_cnt; ++k) {
+                for (uint32_t k = 0; k < ready_cnt; ++k) {
                     const uint32_t slot = s_ready_slots[k];
                     copy_page_cta(reqs[slot].address, slots + slot * kBlockBytes);
                 }
                 __syncthreads();
-                for (uint32_t k = threadIdx.x; k < s_ready_cnt; k += kCtaThreads)
+                for (uint32_t k = threadIdx.x; k < ready_cnt; k += kCtaThreads)
                     results[s_ready_slots[k]] = {IoCode::Success, 0, 0, 0};
                 if (threadIdx.x == 0)
-                    d.statistics.data_reads += s_ready_cnt;
+                    d.statistics.data_reads += ready_cnt;
+                __threadfence_block();
                 __syncthreads();
             }
         }
 
-        if (s_fault)
+        if (faulted || completed_now >= n)
             break;
+        // All warps must finish reading s_* before thread 0 mutates them in the next iteration.
+        __syncthreads();
     }
 
     if (s_fault) {
