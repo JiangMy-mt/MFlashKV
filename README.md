@@ -180,7 +180,7 @@ The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples use
 
 ### MUSA
 
-The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples support an MTT S5000 (`mp_31`) with either a remote mlx5 RoCEv2 target or a local SSD on the GPU host. The default verbs target uses DRAM. For experimental GPU-backed remote target queues and slots, use the [MUSA HBM procedure](target/README.md#experimental-musa-roce-hbm) and append `--hbm` to the initiator command. A mismatch is rejected, not silently converted to DRAM. For an SSD on the GPU host, see [MUSA Local SSD](#musa-local-ssd).
+The [read](examples/musa/read.cc) and [write](examples/musa/write.cc) examples support an MTT S5000 (`mp_31`) with either a remote mlx5 RoCEv2 target or a local SSD on the GPU host. The default verbs target uses DRAM; for GPU-backed remote target queues and slots, see [Verbs target with HBM](target/README.md#verbs-target-with-hbm) and append `--hbm` to the initiator command (a mismatch is rejected, not silently converted to DRAM). For an SSD on the GPU host, see [MUSA Local SSD](#musa-local-ssd).
 
 1. Build the library and examples. Set `MUSA` if the toolkit is not installed at `/usr/local/musa`.
 

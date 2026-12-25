@@ -115,7 +115,7 @@ Graph capture is not exercised by the examples. Stop submissions before calling 
 
 The caller supplies `IoLink` and `IoBuffer` descriptors and owns the payload memory. The context tracks queue pairs and registrations, including partial setup. Use `link.device` in each device-resident batch and `buffer.view` for the payload address and key. When peer-memory is unavailable and registration falls back to DMA-BUF, both the GPU address and byte size must be 4 KiB aligned.
 
-`LinkOptions::target_buffer` selects the **SSD host's** memory type. It defaults to `MFLASHKV_BUFFER_DRAM`. Set `MFLASHKV_BUFFER_HBM` explicitly for an [experimental HBM endpoint](target/README.md#experimental-musa-roce-hbm). Rebuild users of `LinkOptions` with the library. `prepare_link` rejects a different or unknown type with `-ENOTSUP`. HBM uses fixed ABI-sized SQ/CQ/data MRs even at smaller queue depths. The RNIC addresses and rkeys identify these MRs; `data_dma` contains separate SSD-visible addresses. Neither is a local GPU pointer.
+`LinkOptions::target_buffer` selects the **SSD host's** memory type. It defaults to `MFLASHKV_BUFFER_DRAM`. Set `MFLASHKV_BUFFER_HBM` explicitly for an [HBM-backed endpoint](target/README.md#verbs-target-with-hbm). Rebuild users of `LinkOptions` with the library. `prepare_link` rejects a different or unknown type with `-ENOTSUP`. HBM uses fixed ABI-sized SQ/CQ/data MRs even at smaller queue depths. The RNIC addresses and rkeys identify these MRs; `data_dma` contains separate SSD-visible addresses. Neither is a local GPU pointer.
 
 ### Local SSD
 
