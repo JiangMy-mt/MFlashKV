@@ -1,8 +1,8 @@
 #include "local.muh"
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
 #include "batch.muh"
-static_assert(mflashkv::musa::kLanes == mflashkv::musa::detail::kCtaThreads,
-              "RoCE and local CTA thread counts must match");
+static_assert(mflashkv::musa::kLanes == 32u && mflashkv::musa::detail::kCtaThreads >= mflashkv::musa::kLanes,
+              "RoCE runs on warp 0 within the CTA");
 #endif
 #include <cerrno>
 
@@ -22,14 +22,14 @@ __device__ void issue_roce(const IoBatch& b, Operation op) {
         go_val = total && total <= b.requests.capacity && !d.state.fault;
         __threadfence_block();
     }
-    const bool go = broadcast(go_val) != 0;
+    const bool go = bcast(go_val) != 0;
     bool posted = true;
     if (go)
         posted = issue_wave(d, b.requests.items, b.results, *b.requests.count);
     // A false return after count is recorded means a WQE was refused. An
     // out-of-range wave returns earlier and leaves count at zero.
     if (!posted) {
-        const bool had_count = broadcast(d.count != 0) != 0;
+        const bool had_count = bcast(d.count != 0) != 0;
         if (had_count) {
             fail(d);
             if (leader()) {
@@ -37,7 +37,7 @@ __device__ void issue_roce(const IoBatch& b, Operation op) {
                 d.count = 0;
                 __threadfence_block();
             }
-            __syncthreads();
+            sync_lanes();
         }
     }
 }
@@ -48,11 +48,11 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
         d.policy = policy;
         __threadfence_block();
     }
-    uint32_t active = broadcast(d.count);
+    uint32_t active = bcast(d.count);
     unsigned first = 0;
     PendingReads pending{d.local->pending_slots};
     while (active) {
-        const unsigned count = active; // stable across all warps until next wave
+        const unsigned count = active; // stable across all lanes until next wave
         const bool final = first + count >= *b.requests.count;
         bool nvme_error = false, error = false;
         if (!finish_wave(d, b.requests.items + first, b.results + first, pending, nvme_error, final)) {
@@ -70,13 +70,13 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
             more_val = !error && !nvme_error && first < *b.requests.count;
             __threadfence_block();
         }
-        const bool more = broadcast(more_val) != 0;
+        const bool more = bcast(more_val) != 0;
         if (!more)
             break; // an NVMe error ends the batch after draining its wave
         const bool posted =
             issue_wave(d, b.requests.items + first, b.results + first, *b.requests.count - first);
         if (!posted) {
-            const bool had_count = broadcast(d.count != 0) != 0;
+            const bool had_count = bcast(d.count != 0) != 0;
             if (had_count) {
                 fail(d);
                 if (leader())
@@ -90,14 +90,14 @@ __device__ void finish_roce(const IoBatch& b, ReadPolicy policy) {
                 if (leader() && ok)
                     pending.settle(IoCode::Success);
             }
-            __syncthreads();
+            sync_lanes();
             if (leader()) {
                 pending.settle(IoCode::TransportError);
                 d.count = 0;
                 __threadfence_block();
             }
         }
-        active = broadcast(d.count);
+        active = bcast(d.count);
     }
 }
 #endif
@@ -109,7 +109,8 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         return;
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
     if (d->transport == LinkTransport::RoCE) {
-        issue_roce(b, op);
+        if (threadIdx.x < kLanes)
+            issue_roce(b, op);
         return;
     }
 #endif
@@ -124,7 +125,8 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
         return;
 #ifndef MFLASHKV_MUSA_LOCAL_ONLY
     if (d->transport == LinkTransport::RoCE) {
-        finish_roce(b, Pipelined ? ReadPolicy::Pipelined : ReadPolicy::Fused);
+        if (threadIdx.x < kLanes)
+            finish_roce(b, Pipelined ? ReadPolicy::Pipelined : ReadPolicy::Fused);
         return;
     }
 #endif
