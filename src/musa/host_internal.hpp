@@ -46,10 +46,11 @@ struct LinkResources {
 #endif
     DeviceLink* device{};
     LinkLifecycle lifecycle = LinkLifecycle::Empty;
-    // Local links have no IoContext; retain the GPU, target fd and mapped regions.
+    // Local links have no IoContext; retain the GPU, target fd, DMA table and mapped regions.
     int gpu = 0;
     int target_fd = -1;
     void* hbm_ipc_ptr = nullptr;
+    uint64_t* dma_table = nullptr;
     std::vector<LocalMapping> local_mappings;
 };
 

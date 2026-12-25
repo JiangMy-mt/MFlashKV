@@ -199,7 +199,10 @@ int main(int argc, char **argv) {
         if (!selected[i]) continue;
         if (stopping) goto cleanup;
         struct mflashkv_hbm_request h = { .index = (unsigned)index, .qid = i + 1, .dma_buf_fd = -1, .reserved = 0 };
+        unsigned int sync = 1;
         if (!rt_ok(musaMalloc(&buffers[i], bytes), "musaMalloc HBM") ||
+            !mu_ok(muPointerSetAttribute(&sync, MU_POINTER_ATTRIBUTE_SYNC_MEMOPS, (MUdeviceptr)buffers[i]),
+                   "SYNC_MEMOPS") ||
             !rt_ok(musaMemset(buffers[i], 0, MFLASHKV_QUEUE_BYTES), "zero HBM SQ/CQ") ||
             !rt_ok(musaMemset((char*)buffers[i] + MFLASHKV_QUEUE_BYTES, 0xa5, MFLASHKV_DATA_BYTES), "init HBM slots") ||
             !rt_ok(musaDeviceSynchronize(), "sync HBM init"))

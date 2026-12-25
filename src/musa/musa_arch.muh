@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <musa_runtime.h>
 
-// Architecture-isolated S5000 (mp_31) / S6000 (mp_32) MMIO & coherence primitives.
+// Architecture-isolated S5000 (mp_31) MMIO & coherence primitives.
 namespace mflashkv::musa::arch {
 
 __device__ __forceinline__ void system_fence() {
@@ -22,22 +22,10 @@ __device__ __forceinline__ void nvme_doorbell_32(uint64_t addr, uint32_t val) {
     system_fence();
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310)
     asm volatile("LSU.ATOM_32.XCHG %0, %1, slc=byp;" : : "R"(addr), "R"(val) : "memory");
-#elif defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 320)
-    // S6000 (mp_32): validate exact slc=byp / MMIO store instruction during mp_32 smoke test.
-    asm volatile("LSU.ATOM_32.XCHG %0, %1, slc=byp;" : : "R"(addr), "R"(val) : "memory");
+#elif defined(__MUSA_ARCH__)
+#error "Native MUSA doorbell posting supports mp_31 (__MUSA_ARCH__ == 310) only"
 #else
     *reinterpret_cast<volatile uint32_t*>(addr) = val;
-#endif
-    system_fence();
-}
-
-// 64-bit PCIe MMIO NIC BlueFlame UAR doorbell write (used by RoCEv2 path).
-__device__ __forceinline__ void nic_doorbell_64(uint64_t* addr, uint64_t val) {
-    system_fence();
-#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
-    asm volatile("LSU.ATOM_64.XCHG %0, %1, slc=byp;" : : "R"(addr), "R"(val) : "memory");
-#else
-    *reinterpret_cast<volatile uint64_t*>(addr) = val;
 #endif
     system_fence();
 }

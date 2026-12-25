@@ -93,7 +93,6 @@ int import(const LinkOptions& o, DeviceLink& d) {
     d.max_polls = o.max_polls;
     d.phase = 1;
     d.transport = LinkTransport::RoCE;
-    d.buffer_kind = e.buffer_kind;
     return 0;
 }
 int isolate(LinkResources* l) {

@@ -103,7 +103,8 @@ __global__ void issue(const IoBatch* batches, Operation op) {
         return;
     }
 #endif
-    local::issue_local(b, op);
+    if (d->transport == LinkTransport::Local)
+        local::issue_local(b, op);
 }
 
 template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
@@ -117,13 +118,18 @@ template <bool Pipelined> __global__ void finish(const IoBatch* batches) {
         return;
     }
 #endif
-    local::finish_local<Pipelined>(b);
+    if (d->transport == LinkTransport::Local)
+        local::finish_local<Pipelined>(b);
 }
 
 // The kernels read the batch array themselves, so it must live in device memory.
 __host__ bool on_device(const void* p) {
     musaPointerAttributes a{};
-    return musaPointerGetAttributes(&a, p) == musaSuccess && a.type == musaMemoryTypeDevice;
+    if (musaPointerGetAttributes(&a, p) != musaSuccess) {
+        (void)musaGetLastError();
+        return false;
+    }
+    return a.type == musaMemoryTypeDevice;
 }
 } // namespace
 

@@ -96,17 +96,26 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         return fail_cleanup(-errno);
 
     const auto& qe = claim.target.endpoint;
+    if (qe.buffer_kind == MFLASHKV_BUFFER_SHARED)
+        return fail_cleanup(-ENOTSUP);
     if (qe.abi != MFLASHKV_ABI || !valid_queue_depth(qe.depth) || qe.buffer_slots != qe.depth ||
         qe.buffer_kind > MFLASHKV_BUFFER_HBM || !qe.nsid || !qe.qid || qe.qid > MFLASHKV_QPS ||
+        qe.qid != o.qid ||
         (qe.lba_bytes != 512 && qe.lba_bytes != 1024 && qe.lba_bytes != 2048 && qe.lba_bytes != 4096))
         return fail_cleanup(-EINVAL);
 
-    const uint32_t lbas = kBlockBytes / qe.lba_bytes;
-    const uint64_t total_blocks = qe.ns_blocks / lbas;
+    const uint32_t queried_depth = qe.depth;
+    const uint32_t queried_buffer_kind = qe.buffer_kind;
+    const uint32_t queried_lba_bytes = qe.lba_bytes;
+    const uint32_t queried_nsid = qe.nsid;
+    const uint32_t queried_qid = qe.qid;
+    const uint64_t queried_ns_blocks = qe.ns_blocks;
+    const uint32_t lbas = kBlockBytes / queried_lba_bytes;
+    const uint64_t total_blocks = queried_ns_blocks / lbas;
     if (o.first_block >= total_blocks || o.block_count > total_blocks - o.first_block)
         return fail_cleanup(-EINVAL);
 
-    if (qe.buffer_kind == MFLASHKV_BUFFER_HBM) {
+    if (queried_buffer_kind == MFLASHKV_BUFFER_HBM) {
         if (std::memcmp(gpu.uuid.bytes, claim.ipc.gpu_uuid, sizeof(gpu.uuid.bytes)) != 0)
             return fail_cleanup(-EXDEV);
     }
@@ -116,6 +125,13 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
         return fail_cleanup(-errno);
 
     const auto& e = claim.target.endpoint;
+    // Per local_uapi.h, sqdb.bytes is the length of the BAR0 mapping covering both SQ and CQ doorbells.
+    if (e.abi != MFLASHKV_ABI || e.depth != queried_depth || e.buffer_slots != e.depth ||
+        e.buffer_kind != queried_buffer_kind || e.lba_bytes != queried_lba_bytes || e.nsid != queried_nsid ||
+        e.qid != queried_qid || e.ns_blocks != queried_ns_blocks || e.sqdb.bytes < sizeof(uint32_t) ||
+        ((e.sqdb.addr | e.cqdb.addr) & (sizeof(uint32_t) - 1)) != 0 ||
+        e.sqdb.addr > e.sqdb.bytes - sizeof(uint32_t) || e.cqdb.addr > e.sqdb.bytes - sizeof(uint32_t))
+        return fail_cleanup(-EINVAL);
     const uint64_t link_blocks = o.block_count ? o.block_count : (total_blocks - o.first_block);
 
     DeviceLink initial{};
@@ -129,12 +145,10 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
     initial.blocks = link_blocks;
     initial.max_polls = o.max_polls;
     initial.phase = 1;
-    initial.buffer_kind = e.buffer_kind;
 
     for (uint32_t i = 0; i < e.depth; ++i) {
         if (!e.data_dma[i] || (e.data_dma[i] & (kBlockBytes - 1)))
             return fail_cleanup(-EINVAL);
-        initial.data_dma[i] = e.data_dma[i];
     }
 
     // Populate host-visible target geometry before mapping staging regions.
@@ -187,9 +201,15 @@ int open_local_link(const LocalLinkOptions& o, IoLink* link) {
     initial.sqdb = remote.memory.sqdb;
     initial.cqdb = remote.memory.cqdb;
 
+    const size_t dma_bytes = size_t(e.depth) * sizeof(uint64_t);
+    if (int rc = map_musa_err(musaMalloc(reinterpret_cast<void**>(&r->dma_table), dma_bytes)))
+        return fail_cleanup(rc);
+    if (int rc = map_musa_err(musaMemcpy(r->dma_table, e.data_dma, dma_bytes, musaMemcpyHostToDevice)))
+        return fail_cleanup(rc);
+    initial.dma = r->dma_table;
+
     if (int rc = map_musa_err(musaMalloc(reinterpret_cast<void**>(&r->device), sizeof(initial))))
         return fail_cleanup(rc);
-    initial.dma = r->device->data_dma;
     if (int rc = map_musa_err(musaMemcpy(r->device, &initial, sizeof(initial), musaMemcpyHostToDevice)))
         return fail_cleanup(rc);
     if (musaStreamSynchronize(nullptr) != musaSuccess)
@@ -213,8 +233,13 @@ int query_link_state(const IoLink* link, LinkLifecycle* out) {
         *out = link->resources->lifecycle;
         return 0;
     }
-    *out = LinkLifecycle::Empty;
-    return 0;
+    if (link->transport == LinkTransport::None) {
+        if (link->context || link->resources)
+            return -EINVAL;
+        *out = LinkLifecycle::Empty;
+        return 0;
+    }
+    return -EINVAL;
 }
 
 int close_link(IoLink* link) {
@@ -225,16 +250,18 @@ int close_link(IoLink* link) {
         return detail::close_roce_link(link);
 #endif
     if (link->transport == LinkTransport::None)
-        return 0;
+        return (!link->context && !link->resources) ? 0 : -EINVAL;
     if (link->transport != LinkTransport::Local || !link->resources)
         return -EINVAL;
 
     auto* r = link->resources;
+    if (r->lifecycle == LinkLifecycle::RecoveryRequired)
+        return kProcessExitRequired;
     r->lifecycle = LinkLifecycle::Closing;
 
     // 1. Ensure all GPU work touching mapped doorbells/queues/slots has stopped.
     //    If device sync fails, mappings and target_fd MUST remain alive until process exit.
-    if (r->device || !r->local_mappings.empty() || r->hbm_ipc_ptr) {
+    if (r->device || r->dma_table || !r->local_mappings.empty() || r->hbm_ipc_ptr) {
         if (musaSetDevice(r->gpu) != musaSuccess || musaDeviceSynchronize() != musaSuccess) {
             r->lifecycle = LinkLifecycle::RecoveryRequired;
             return kProcessExitRequired;
@@ -247,6 +274,13 @@ int close_link(IoLink* link) {
         }
         r->device = nullptr;
         link->device = nullptr;
+    }
+    if (r->dma_table) {
+        if (musaFree(r->dma_table) != musaSuccess) {
+            r->lifecycle = LinkLifecycle::RecoveryRequired;
+            return kProcessExitRequired;
+        }
+        r->dma_table = nullptr;
     }
 
     // 2. Unregister MUSA host mappings and unmap VMAs before closing target_fd.
@@ -280,9 +314,8 @@ int close_link(IoLink* link) {
 
     if (r->target_fd >= 0) {
         if (close(r->target_fd) != 0) {
-            int err = -errno;
             r->lifecycle = LinkLifecycle::RecoveryRequired;
-            return err ? err : -EIO;
+            return kProcessExitRequired;
         }
         r->target_fd = -1;
     }

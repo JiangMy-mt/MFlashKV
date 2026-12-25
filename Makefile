@@ -41,7 +41,9 @@ lru-cuda:
 
 ascend950: ascend
 
-all examples: cuda musa ascend hip lru-cuda
+all examples:
+	@echo "Choose a backend with 'make cuda', 'make musa', 'make ascend' or 'make hip'." >&2
+	@exit 2
 target:
 	$(MAKE) -C target
 target-hbm:

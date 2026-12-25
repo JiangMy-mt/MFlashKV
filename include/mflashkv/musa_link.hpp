@@ -88,8 +88,6 @@ struct DeviceLink : IoLinkDevice {
     LinkStateDevice state{};
     LinkStatistics statistics{};
     LinkTransport transport = LinkTransport::RoCE;
-    uint32_t buffer_kind = 0;
-    uint64_t data_dma[kQueueDepth]{};
 };
 
 struct LinkLocal {

@@ -110,11 +110,12 @@ __device__ bool submit_wave(DeviceLink& d, Operation op, const IoRequest* reqs, 
     for (uint32_t i = threadIdx.x; i < n; i += kCtaThreads) {
         const uint32_t pos = nvme::ring_advance(tail0, i, depth);
         nvme::Command cmd{};
-        nvme::fill_rw(cmd, opcode, nvme::advance_cid(base_cid, i), d.nsid, d.data_dma[i],
+        nvme::fill_rw(cmd, opcode, nvme::advance_cid(base_cid, i), d.nsid, d.dma[i],
                       d.first + reqs[i].block_id, d.lbas);
         sq[pos] = cmd;
         results[i] = {IoCode::Pending, 0, 0, 0};
     }
+    arch::system_fence();
     __syncthreads();
 
     const uint32_t next_tail = nvme::ring_advance(tail0, n, depth);
@@ -156,15 +157,17 @@ __device__ bool submit_wave(DeviceLink& d, Operation op, const IoRequest* reqs, 
 template <bool Pipelined>
 __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* reqs, IoStatus* results,
                                   uint32_t n, uint16_t base_cid) {
-    __shared__ uint32_t s_seen[64]; // 2048 bits
-    __shared__ uint32_t s_ok[64];   // 2048 bits (confirmed Read slots awaiting Fused copy)
-    __shared__ uint32_t s_ready_slots[256];
+    constexpr uint32_t kSeenWords = (kQueueDepth + 31u) / 32u;
+    constexpr uint32_t kReadyBatchCap = kCtaThreads;
+    __shared__ uint32_t s_seen[kSeenWords];
+    __shared__ uint32_t s_ok[kSeenWords]; // confirmed Read slots awaiting Fused copy
+    __shared__ uint32_t s_ready_slots[kReadyBatchCap];
     __shared__ uint32_t s_ready_cnt;
     __shared__ uint32_t s_completed;
     __shared__ uint32_t s_nvme_err;
     __shared__ uint32_t s_fault;
 
-    for (uint32_t i = threadIdx.x; i < 64u; i += kCtaThreads) {
+    for (uint32_t i = threadIdx.x; i < kSeenWords; i += kCtaThreads) {
         s_seen[i] = 0;
         s_ok[i] = 0;
     }
@@ -189,7 +192,7 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
             uint8_t phase = static_cast<uint8_t>(d.phase & 1u);
             ++d.statistics.cq_reads;
 
-            while (s_completed < n && batch_ready < 256u) {
+            while (s_completed < n && batch_ready < kReadyBatchCap) {
                 const uint64_t hi = arch::cqe_load_hi64(cq + head);
                 const uint16_t st = static_cast<uint16_t>(hi >> 48);
                 if (static_cast<uint8_t>(st & 1u) != phase) {
@@ -243,6 +246,7 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
 
         if constexpr (Pipelined) {
             if (op == Operation::Read && s_ready_cnt > 0) {
+                arch::system_fence();
                 for (uint32_t k = 0; k < s_ready_cnt; ++k) {
                     const uint32_t slot = s_ready_slots[k];
                     copy_page_cta(reqs[slot].address, slots + slot * kBlockBytes);
@@ -275,6 +279,7 @@ __device__ WaveOutcome drain_wave(DeviceLink& d, Operation op, const IoRequest* 
 
     if constexpr (!Pipelined) {
         if (op == Operation::Read) {
+            arch::system_fence();
             uint32_t copied = 0;
             for (uint32_t i = 0; i < n; ++i) {
                 if (s_ok[i >> 5] & (1u << (i & 31u))) {

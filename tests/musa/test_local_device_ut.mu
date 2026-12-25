@@ -28,6 +28,7 @@ struct MockEnv {
     void* d_cq = nullptr;
     void* d_slots = nullptr;
     void* d_disk = nullptr;
+    uint64_t* d_dma = nullptr;
     uint32_t depth = 256;
     uint32_t blocks = 1024;
 
@@ -37,6 +38,7 @@ struct MockEnv {
         MCHECK(musaMalloc(&d_cq, size_t(depth) * 16));
         MCHECK(musaMalloc(&d_slots, size_t(depth) * kBlockBytes));
         MCHECK(musaMalloc(&d_disk, size_t(blocks) * kBlockBytes));
+        MCHECK(musaMalloc(&d_dma, size_t(depth) * sizeof(uint64_t)));
         MCHECK(musaMemset(d_sq, 0, size_t(depth) * 64));
         MCHECK(musaMemset(d_cq, 0, size_t(depth) * 16));
         MCHECK(musaMemset(d_slots, 0, size_t(depth) * kBlockBytes));
@@ -47,6 +49,11 @@ struct MockEnv {
                 h_disk[size_t(b) * kBlockBytes + k] =
                     uint8_t((b * 29u + k * 11u + qid * 3u + 0x37u) & 0xFFu);
         MCHECK(musaMemcpy(d_disk, h_disk.data(), h_disk.size(), musaMemcpyHostToDevice));
+
+        std::vector<uint64_t> h_dma(depth);
+        for (uint32_t i = 0; i < depth; ++i)
+            h_dma[i] = 0x100000000ULL + i * kBlockBytes;
+        MCHECK(musaMemcpy(d_dma, h_dma.data(), size_t(depth) * sizeof(uint64_t), musaMemcpyHostToDevice));
 
         MockDeviceLink init{};
         init.transport = LinkTransport::Local;
@@ -62,11 +69,9 @@ struct MockEnv {
         init.phase = 1;
         init.mock_mode = 1;
         init.mock_disk_addr = reinterpret_cast<uintptr_t>(d_disk);
-        for (uint32_t i = 0; i < depth; ++i)
-            init.data_dma[i] = 0x100000000ULL + i * kBlockBytes;
+        init.dma = d_dma;
 
         MCHECK(musaMalloc(&d_link, sizeof(init)));
-        init.dma = d_link->data_dma;
         MCHECK(musaMemcpy(d_link, &init, sizeof(init), musaMemcpyHostToDevice));
         return 0;
     }
@@ -74,6 +79,8 @@ struct MockEnv {
     void destroy() {
         if (d_link)
             musaFree(d_link);
+        if (d_dma)
+            musaFree(d_dma);
         if (d_disk)
             musaFree(d_disk);
         if (d_slots)
@@ -237,6 +244,7 @@ int main() {
         MCHECK(musaMemcpy(d_cnt1, &cnt, sizeof(cnt), musaMemcpyHostToDevice));
         assert(submit_batches(d_batches, 1, stream, Operation::Write) == 0);
         assert(finish_batches(d_batches, 1, stream, ReadPolicy::Fused) == 0);
+        MCHECK(musaStreamSynchronize(stream));
 
         for (uint32_t i = 0; i < cnt; ++i)
             h_reqs[i] = {500 + i, d_alt + size_t(i) * kBlockBytes, 0};
